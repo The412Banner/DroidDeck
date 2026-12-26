@@ -235,7 +235,10 @@ object MemoryLog {
     fun start() {
         val mapped = MemoryReadout.MappedGpu(MAPPED_GPU_KEEP_MS)
         start(
-            sample = { MemoryReadout.device()?.let { android.util.Log.i(TAG, line(it, MemoryReadout.split(mapped))) } },
+            sample = {
+                MemoryReadout.device()?.let { android.util.Log.i(TAG, line(it, MemoryReadout.split(mapped))) }
+                com.droiddeck.launcher.core.FreedMemory.check()
+            },
             awaitNextTick = { Thread.sleep(PERIOD_MS) },
         )
     }

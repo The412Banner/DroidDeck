@@ -996,6 +996,7 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
     private val losslessCheck = java.util.concurrent.atomic.AtomicBoolean()
     private var losslessTicks = 0
     @Volatile private var frameGenInventoryIds: Set<Long>? = null
+    @Volatile private var frameGenInventoryStamp: Int? = null
     @Volatile private var frameGenInventoryRevision = -1L
     private val frameGenInventoryLock = Any()
     @Volatile private var frameGenInventoryLastAttemptAt = 0L
@@ -4180,11 +4181,14 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
             val focusedAppId = AgentGuest.focus(this)?.let { snapshot ->
                 snapshot.optLong("focusedApp").takeIf { snapshot.has("focusedApp") }
             }
+            // On Steam's own screen a new game can have been installed; without one the list still holds.
+            val unchangedAtHome = focusedAppId != null && (focusedAppId <= 0 || focusedAppId == 769L) &&
+                frameGenInventoryStamp == Library.installStamp(this)
             val stillKnown = synchronized(frameGenInventoryLock) {
                 frameGenInventoryRefreshDue = false
                 val known = frameGenInventoryIds
                 val keep = known != null && focusedAppId != null &&
-                    AgentGuest.focusedInstalledSteamAppId(focusedAppId, cachedIds + known) != null
+                    (unchangedAtHome || AgentGuest.focusedInstalledSteamAppId(focusedAppId, cachedIds + known) != null)
                 if (!keep) {
                     frameGenInventoryIds = null
                     frameGenInventoryLastAttemptAt = 0L
@@ -4228,6 +4232,7 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
             }
 
             if (shouldScan) {
+                frameGenInventoryStamp = Library.installStamp(this)
                 val currentIds = runCatching {
                     Library.launchableGames(this, strictRead = true)
                         .mapNotNull { it.profileKey.toLongOrNull() }
@@ -4280,7 +4285,7 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
         if (activeAppId == null) {
             val focus = AgentGuest.focus(this)
             val focusedAppId = focus?.optLong("focusedApp", 0L) ?: 0L
-            val rescan = !scannedNow && focusedAppId > 0 && synchronized(frameGenInventoryLock) {
+            val rescan = !scannedNow && focusedAppId > 0 && focusedAppId != 769L && synchronized(frameGenInventoryLock) {
                 val retained = frameGenInventoryIds
                 if (retained != null && focusedAppId !in retained &&
                     focusedAppId != frameGenInventoryMissedAppId

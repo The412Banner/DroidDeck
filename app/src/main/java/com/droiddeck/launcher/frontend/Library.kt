@@ -307,6 +307,18 @@ object Library {
     internal fun recordedPlay(context: Context, gameId: Long): Long =
         context.getSharedPreferences(PLAYED, Context.MODE_PRIVATE).getLong(java.lang.Long.toUnsignedString(gameId), 0L)
 
+    /** Changes when Steam installs, updates or removes a game, or edits its shortcuts; far cheaper than [launchableGames]. */
+    fun installStamp(context: Context, arch: String = SessionPrefs.activeSteamClientArch(context)): Int =
+        installStamp(steamLibraries(context, arch).map { it.first }, AddedGames.accountConfig(SessionPrefs.steamRoot(context, arch)))
+
+    internal fun installStamp(libraries: List<File>, accountConfig: File?): Int {
+        val manifests = libraries.flatMap { library ->
+            File(library, "steamapps").listFiles { f -> f.name.startsWith("appmanifest_") && f.name.endsWith(".acf") }.orEmpty().toList()
+        }
+        return (manifests + listOfNotNull(accountConfig?.let { File(it, "shortcuts.vdf") }))
+            .map { Triple(it.path, it.lastModified(), it.length()) }.toSet().hashCode()
+    }
+
     internal fun shortcutsLastPlayed(root: File): Map<Long, Long> = runCatching {
         val config = AddedGames.accountConfig(root) ?: return emptyMap()
         val bytes = File(config, "shortcuts.vdf").takeIf { it.isFile }?.readBytes() ?: return emptyMap()
