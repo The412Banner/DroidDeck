@@ -48,7 +48,7 @@ Player controls and observations work over authorized ADB on any build: `state`,
 
 **Setup > Developer > droiddeckctl** is off by default in every build, including debug builds.
 It enables `run`, `guest`, `cdp`, all `env` operations, `override`, `prefs`, `settings set`, `steam`,
-`companion` ([companion packages](development/bottom-screen-companion-api.md#companion-packages)),
+`companion` ([companion packages](https://github.com/Droid-Deck/DroidDeck/blob/main/docs/development/bottom-screen-companion-api.md#companion-packages)),
 and `glasses raw`. The
 toggle switches directly without a confirmation dialog. The bridge refuses to change it through `ui`
 or preference writes. `prefs set` refuses to change the type a key is stored as; remove the key
@@ -603,5 +603,5 @@ ranks a saved local log without ADB. This measures PRoot handler work, not full 
 `override libddfastpath.so FILE` selects a glibc ARM64 shared library in the next session's preload
 list, reports its SHA-256, and refuses installation until the current session stops. It lasts for
 one session; the next session stages the bundled library again. See
-[the profiling workflow](development/proot-performance.md#finding-the-next-fast-path) for timing
+[the profiling workflow](https://github.com/Droid-Deck/DroidDeck/blob/main/docs/development/proot-performance.md#finding-the-next-fast-path) for timing
 boundaries, build commands, path diagnostics, and A/B validation.
