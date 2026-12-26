@@ -379,6 +379,16 @@ class WinCompSourcesTest {
         assertEquals(AutoComponents.findings(app, game), AutoComponents.cachedFindings(app, AutoComponents.appKey(game)!!))
     }
 
+    @Test fun keepingOneGamesFindingsLeavesThoseSavedMeanwhileAlone() {
+        fun entry(id: String) = JSONObject().put("sig", "now").put("findings", JSONArray().put(
+            JSONObject().put("original", id).put("origin", WinCompSources.Origin.XBOX.name).put("auto", true).put("args", JSONArray())))
+        val start = java.util.concurrent.CountDownLatch(1)
+        val writers = (1..8).map { n -> kotlin.concurrent.thread { start.await(); AutoComponents.keepFindings(app, "game$n", entry("part$n")) } }
+        start.countDown()
+        writers.forEach { it.join() }
+        assertEquals((1..8).map { listOf("part$it") }, (1..8).map { n -> AutoComponents.cachedFindings(app, "game$n")?.map { it.original } })
+    }
+
     @Test fun steamworksSharedDepotsMapToComponents() {
         assertEquals(listOf("vcredist2015_dll" to "VC++ 2015", "d3dx9" to "DirectX (June 2010)"), WinCompSources.steamDepots(listOf("228986", "228990", "999")))
         // Hotline Miami's OpenAL depot: the DLL-copy entry, which installs without running anything.

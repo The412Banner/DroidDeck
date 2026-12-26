@@ -16,6 +16,15 @@ class DependencyDetectorTest {
         assertEquals(listOf("vcredist2013"), DependencyDetector.detect(folder).map { it.componentName })
     }
 
+    @Test fun xboxLiveLibrariesAreNotGamesForWindowsLive() {
+        assertEquals(emptyList<String>(), DependencyDetector.componentsFor("Game/Binaries/WinGDK/PartyXboxLive.dll"))
+        assertEquals(emptyList<String>(), DependencyDetector.componentsFor("Game/Plugins/XboxLive/xboxlive_client.dll"))
+        assertEquals(listOf("XLiveRedist"), DependencyDetector.componentsFor("Redist/XLiveRedist/setup_xlive.msi"))
+        assertEquals(listOf("XLiveRedist"), DependencyDetector.componentsFor("xlive.dll"))
+        assertEquals(listOf("XLiveRedist"), DependencyDetector.componentsFor("bin/xlivefnt.dll"))
+        assertEquals(listOf("XLiveRedist"), DependencyDetector.componentsFor("bin/gfwlivesetup.exe"))
+    }
+
     @Test fun dotNetRuntimeInstallersMapToTheirOwnRuntime() {
         assertEquals(listOf("dotnetcoredesktop3"), DependencyDetector.componentsFor("%INSTALLDIR%\\DotNetCore\\windowsdesktop-runtime-3.1.8-win-x64.exe"))
         assertEquals(listOf("dotnetcoredesktop3"), DependencyDetector.componentsFor("_CommonRedist/DotNet/dotnet-runtime-3.1.32-win-x64.exe"))

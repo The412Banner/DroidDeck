@@ -176,7 +176,7 @@ object DependencyDetector {
         if (path.contains("openal") || name.startsWith("oalinst") || name == "openal32.dll" || name == "wrap_oal.dll") return listOf("oalinst")
         if (path.contains("physx") || name.startsWith("physx")) return listOf("physx")
         if (path.contains("xact") || name.startsWith("xactengine") || name.startsWith("x3daudio")) return listOf("xact", "xact_x64")
-        if (path.contains("xliveredist") || name.contains("xlive") || name.startsWith("gfwl") || name.startsWith("dbxlive")) {
+        if (path.contains("xliveredist") || (name.contains("xlive") && !name.contains("xboxlive")) || name.startsWith("gfwl") || name.startsWith("dbxlive")) {
             return listOf("XLiveRedist")
         }
         if (path.contains("xna")) return listOf(if (path.contains("3.1") || path.contains("3_1") || path.contains("v31")) "xna31" else "xna40")
