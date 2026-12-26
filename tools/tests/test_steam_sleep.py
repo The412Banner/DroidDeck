@@ -17,7 +17,7 @@ df() { printf 'header\n- - - %s\n' "${FREE:-9000000}"; }
 kill() { case $1 in -0) return "$GONE" ;; *) echo "$*" >> "$DIR/signals" ;; esac; }
 tr() { case $(command cat) in *) echo "--type=$TYPE" ;; esac; }
 DD_STEAM_SLEEP=1 DD_STEAM_CLIENT_ARCH= DD_STEAM_SLEEP_AFTER=0 FRONT=1 GONE=0 TYPE=renderer
-_dd_game=1 _dd_focus=0 _dd_reaper=7 _dd_store_pid= _dd_slept= _dd_sleep_from=0 _dd_quiet=0 _dd_held= _dd_held_at=0 _dd_slow=
+_dd_game=1 _dd_focus=0 _dd_reaper=7 _dd_store_pid= _dd_slept= _dd_sleep_from=0 _dd_quiet=0 _dd_held= _dd_held_at=0 _dd_slow= _dd_resumed=0
 '''
 
 
@@ -85,7 +85,7 @@ ls -A "$DIR" | grep -c asleep || :
 
     def test_a_wake_while_the_helpers_are_being_asked_cancels_the_request(self):
         out = self.run_shell('''
-echo 3 > "$DIR/.dd-zram.resume"
+echo 3 > "$DIR/.dd-zram.resume"; _dd_resumed=3
 rm() { command rm "$@"; case $* in *ack.s102*) command rm -f "$DIR/.dd-zram.asleep" ;; esac; }
 dd_steam_sleep
 [ -e "$DIR/signals" ] && echo signalled || echo cancelled
@@ -94,7 +94,7 @@ dd_steam_sleep
 
     def test_a_wake_right_after_the_marker_leaves_only_requests_that_are_out_of_date(self):
         out = self.run_shell('''
-echo 3 > "$DIR/.dd-zram.resume"
+echo 3 > "$DIR/.dd-zram.resume"; _dd_resumed=3
 echo() { builtin echo "$@"; case $1 in "101 102") command rm -f "$DIR/.dd-zram.asleep"; builtin echo 4 > "$DIR/.dd-zram.resume" ;; esac; }
 dd_steam_sleep
 [ -e "$DIR/signals" ] && echo signalled || echo cancelled
@@ -130,6 +130,20 @@ dd_steam_sleep
 ls -A "$DIR" | grep -c hold || :
 ''')
         self.assertEqual(out, ['.dd-zram.quiet', '2'])
+
+    def test_waits_anew_after_a_suspend(self):
+        out = self.run_shell('''
+DD_STEAM_SLEEP_AFTER=60 SECONDS=30
+dd_steam_sleep
+SECONDS=300; echo 1 > "$DIR/.dd-zram.resume"
+dd_steam_sleep
+SECONDS=355; dd_steam_sleep
+ls -A "$DIR" | grep -cE "quiet|asleep" || :
+SECONDS=365; dd_steam_sleep
+rm "$DIR/.dd-zram.quiet"; dd_steam_sleep
+ls -A "$DIR" | grep -c asleep || :
+''')
+        self.assertEqual(out, ['0', '1'])
 
     def test_stays_awake_for_ten_minutes_when_too_much_arrives_for_them(self):
         out = self.run_shell('''

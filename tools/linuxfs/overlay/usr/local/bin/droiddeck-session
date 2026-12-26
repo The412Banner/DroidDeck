@@ -1934,6 +1934,10 @@ case $mode in
             _dd_sleep_from=
             return 0
           fi
+          # The count also moves when a suspended session goes on. Steam then shows its top bar for some seconds, and held
+          # helpers could not take it away again.
+          { read -r _count < /tmp/.dd-zram.resume; } 2>/dev/null || :
+          [ "$_count" = "$_dd_resumed" ] || _dd_resumed=$_count _dd_sleep_from=
           [ -n "$_dd_sleep_from" ] || _dd_sleep_from=$SECONDS
           [ $((SECONDS - _dd_sleep_from)) -ge "${DD_STEAM_SLEEP_AFTER:-60}" ] || return 0
           # A move to storage must not be in one of them.
@@ -2070,7 +2074,7 @@ case $mode in
         _dd_rest=0 _dd_rest_until=0 _dd_rest_available=0
         _dd_game=0 _dd_launch_poll_until=0
         _dd_store_apps= _dd_store_from=0 _dd_store_step=0 _dd_store_pid= _dd_store_asked=-30 _dd_store_by= _dd_store_why= _dd_store_off= _dd_file=-1
-        _dd_slept= _dd_sleep_from= _dd_quiet= _dd_held= _dd_held_at=0 _dd_slow=
+        _dd_slept= _dd_sleep_from= _dd_quiet= _dd_held= _dd_held_at=0 _dd_slow= _dd_resumed=
         rm -f /tmp/.dd-zram.asleep /tmp/.dd-zram.loud /tmp/.dd-zram.quiet
         while kill -0 "$dd_session_pid" 2>/dev/null; do
           dd_memory_tick
