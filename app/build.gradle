@@ -219,7 +219,9 @@ android {
             }
         }
         release {
-            minifyEnabled false
+            // Local builds skip this step, so the quick dex-only loop keeps working; -PshrinkCode=true turns it on.
+            minifyEnabled ciBuild || project.hasProperty('shrinkCode')
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             signingConfig signingConfigs.testkey
         }
     }
