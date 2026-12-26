@@ -1763,6 +1763,46 @@ static void shared_memory(void) {
   broker_up = 0;
 }
 
+static void a_cancelled_save_keeps_shared_memory(void) {
+  replacement = memfd_create("shared", MFD_CLOEXEC);
+  struct stat sb;
+  assert(replacement >= 0 && !fstat(replacement, &sb));
+  uint64_t key = dmabuf_identity((uint64_t)sb.st_ino);
+  down.vkGetMemoryFdKHR = memory_fd;
+  struct shim_steer handle = {.handle = 43};
+  VkExportMemoryAllocateInfo exports = {.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
+  VkImportMemoryFdInfoKHR imports = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, .fd = -1}, again = {0};
+  VkMemoryAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &exports};
+  struct rec_vkAllocateMemory allocation = {.pAllocateInfo = &info};
+  struct shim_rec *r = (struct shim_rec *)&allocation;
+  r->made = &handle;
+  r->nmade = 1;
+  struct obj_state *st = state_get(handle.handle, 1);
+
+  st->export_ino = key;
+  shared_keep(r, st);
+  assert(st->shared_fd);
+  assert(shared_again(r, st, &again) == 1 && !st->shared_fd);
+  assert(info.pNext == &again && again.pNext == &exports && import_ino_of(&again, NULL) == key);
+  close(again.fd);
+  info.pNext = &imports;
+  st->export_ino = 0;
+  r->import_ino = key;
+  again = (VkImportMemoryFdInfoKHR){0};
+  shared_keep(r, st);
+  assert(shared_again(r, st, &again) == 1 && !again.sType && import_ino_of(&imports, NULL) == key);
+  close(imports.fd);
+
+  shared_keep(r, st);
+  int held = st->shared_fd - 1;
+  st->in_place = 1;
+  assert(!shared_again(r, st, &again) && !st->shared_fd && fcntl(held, F_GETFD) < 0);
+  r->import_ino = key + 1;
+  shared_keep(r, st);
+  assert(!st->shared_fd);
+  close(replacement);
+}
+
 static void memory_total(void) {
   uint64_t before = ddsnap_vk_control.memory;
   uint64_t handles[] = {0x7001, 0x7002};
@@ -1960,6 +2000,42 @@ static void a_taken_place_is_left_alone(void) {
   rebuilding = 1;
   assert(restore(1) != 0);
   assert(*taken_place == 5);
+}
+
+static VkResult fail_alloc_memory(VkDevice dev, const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *a, VkDeviceMemory *out) {
+  (void)dev;
+  (void)info;
+  (void)a;
+  (void)out;
+  return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
+
+static void a_failed_restore_drops_shared_memory_fds(void) {
+  replacement = memfd_create("shared-fail", MFD_CLOEXEC);
+  struct stat sb;
+  assert(replacement >= 0 && !fstat(replacement, &sb));
+  uint64_t key = dmabuf_identity((uint64_t)sb.st_ino);
+  replay_supported = 0;
+  address_driver();
+  down.vkGetMemoryFdKHR = memory_fd;
+  VkDevice dev = make_device(0, 0);
+  VkExportMemoryAllocateInfo shared = {.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+                                       .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+  VkDeviceMemory first = make_buffer(dev, 0, 4096, &shared);
+  VkDeviceMemory second = make_buffer(dev, 0, 4096, &shared);
+  struct obj_state *s1 = state_get((uintptr_t)first, 1);
+  struct obj_state *s2 = state_get((uintptr_t)second, 1);
+  s1->export_ino = key;
+  s2->export_ino = key;
+  assert(!checkpoint());
+  int fd1 = s1->shared_fd - 1;
+  int fd2 = s2->shared_fd - 1;
+  assert(fd1 >= 0 && fd2 >= 0 && fcntl(fd1, F_GETFD) >= 0 && fcntl(fd2, F_GETFD) >= 0);
+  down.vkAllocateMemory = fail_alloc_memory;
+  assert(restore(1) != 0);
+  assert(!s1->shared_fd && !s2->shared_fd);
+  assert(fcntl(fd1, F_GETFD) < 0 && fcntl(fd2, F_GETFD) < 0);
+  close(replacement);
 }
 
 static void apart(void (*run)(void)) {
@@ -2744,6 +2820,8 @@ int main(void) {
   queue_replay(0);
   queue_replay(1);
   shared_memory();
+  apart(a_cancelled_save_keeps_shared_memory);
+  apart(a_failed_restore_drops_shared_memory_fds);
   swapchain_replay(0);
   swapchain_replay(1);
   pipelines_outlive_modules();

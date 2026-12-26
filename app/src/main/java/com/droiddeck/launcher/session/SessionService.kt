@@ -384,6 +384,7 @@ class SessionService : Service() {
             }
             ACTION_SUSPEND_POLICY_CHANGED -> {
                 if (!SessionState.running) return START_NOT_STICKY
+                cancelAdaptiveSuspend()
                 val active = readSuspendSettings()
                 SessionEvents.record("session.suspend_policy", mapOf(
                     "policy" to active.policy, "keepDownloads" to active.keepDownloads))
@@ -430,6 +431,8 @@ class SessionService : Service() {
         savedSlot = null
         automaticSave = null
         autoSaveBlockedThisSession = false
+        hibernatedSlot = null
+        HibernationNotification.cancelAll(this)
         SessionState.autoThawSlot = null
         SessionSnapshots.clearFrames()
         thawCancelled = false
@@ -2079,6 +2082,7 @@ class SessionService : Service() {
     @Volatile private var thawCancelled = false
     // Set once the session's processes were saved and ended: their exit is the session's normal end
     @Volatile private var savedSlot: String? = null
+    private var hibernatedSlot: String? = null
     private val snapshotSaved get() = savedSlot != null
     @Volatile private var snapshotSaving = false
     // How the session's process ended while a save was under way (main thread)
@@ -2129,6 +2133,7 @@ class SessionService : Service() {
             SessionState.snapshotSaves++
             return
         }
+        cancelAdaptiveSuspend()
         val gen = sessionGen
         val root = SessionState.guestPid
         // A thawed session's programs still name the session they were first started in.
@@ -2162,7 +2167,10 @@ class SessionService : Service() {
         val progress = { done: Float -> mainHandler.post { if (gen == sessionGen) SessionState.snapshotProgress = done }; Unit }
 
         fun save(again: Boolean) = SessionSnapshots.save(
-            this, slot, root, spawnSession, gameId, null, inputDir, progress, frame, keyboardLayout,
+            this, slot, root, spawnSession, gameId,
+            if (automatic && gameId != null) com.droiddeck.launcher.frontend.LibraryCache.load(this)
+                .firstOrNull { it.gameIdString == gameId || Integer.toUnsignedString(it.appId) == gameId }?.name else null,
+            inputDir, progress, frame, keyboardLayout,
             again = again, auto = automatic, control = control,
         )
 
@@ -2195,9 +2203,15 @@ class SessionService : Service() {
         }
 
         fun finish(failure: SessionSnapshots.Failure?, awake: Boolean) {
+            val lost = !awake && controller?.guestLost == true
+            val outstanding = !awake && controller?.restoreOutstanding == true
+            val outcome = background?.outcome(failure, hasVisibleSurface, lost, outstanding)
             synchronized(saveStateLock) {
                 if (savingGen != gen) return
-                if (gen == sessionGen && failure == null) savedSlot = slot
+                if (gen == sessionGen && SessionState.running && failure == null) {
+                    savedSlot = slot
+                    if (outcome == AutomaticSave.Outcome.THAW || outcome == AutomaticSave.Outcome.STOP) hibernatedSlot = slot
+                }
                 snapshotSaving = false
                 automaticSave = null
                 SessionState.savingSnapshot = false
@@ -2211,9 +2225,7 @@ class SessionService : Service() {
             if (background != null) {
                 if (background.blocksRetry(failure)) autoSaveBlockedThisSession = true
                 if (failure != null && exited != null) return stopSession(exited, gen)
-                val lost = !awake && controller?.guestLost == true
-                val outstanding = !awake && controller?.restoreOutstanding == true
-                when (background.outcome(failure, hasVisibleSurface, lost, outstanding)) {
+                when (checkNotNull(outcome)) {
                     AutomaticSave.Outcome.WAKE_FAILED -> {
                         SessionState.suspended = true
                         SessionState.resumeFailed = true
@@ -2221,11 +2233,7 @@ class SessionService : Service() {
                         if (lost) autoSaveBlockedThisSession = true
                         if (hasVisibleSurface) resumeSession(panelVisible = false)
                     }
-                    AutomaticSave.Outcome.STOP -> stopSession(0, gen)
-                    AutomaticSave.Outcome.THAW -> {
-                        SessionState.autoThawSlot = background.slot
-                        stopSession(0, gen)
-                    }
+                    AutomaticSave.Outcome.STOP, AutomaticSave.Outcome.THAW -> stopSession(0, gen)
                     AutomaticSave.Outcome.RESUME -> resumeSession(panelVisible = false)
                     AutomaticSave.Outcome.REFREEZE -> {
                         SessionState.suspended = false
@@ -2674,6 +2682,7 @@ class SessionService : Service() {
         SteamGameProcess.windowOpen(gameId, com.droiddeck.launcher.agent.AgentGuest.focus(this))
 
     private fun resumeSession(panelVisible: Boolean = true, restartRecovery: Boolean = true) {
+        cancelAdaptiveSuspend()
         automaticSave?.onReturn()
         // An explicit resume restarts the pacing; an automatic one (XR visibility, a queued launch) only marks a
         // request when an attempt is due, so an exhausted budget leaves the paused overlay idle.
@@ -2876,6 +2885,54 @@ class SessionService : Service() {
         syncWatcher = watcher
     }
 
+    @Volatile private var adaptiveTimer: Runnable? = null
+
+    private fun cancelAdaptiveSuspend() = synchronized(stopLock) {
+        adaptiveTimer?.let(mainHandler::removeCallbacks)
+        adaptiveTimer = null
+    }
+
+    private fun adaptivePolicy() = AdaptiveSuspendPolicy(
+        delaySeconds = SessionPrefs.adaptiveSuspendDelaySeconds(this),
+        lowMemory = SessionPrefs.adaptiveSuspendOnLowMemory(this),
+        running = SessionState.running, closing = SessionState.closing, stopRequested = SessionState.stopRequested,
+        steam = SessionState.mode == MODE_STEAM, snapshotsOn = SessionState.snapshotsOn,
+        suspended = SessionState.suspended, suspending = SessionState.suspending, resuming = SessionState.resuming,
+        resumeFailed = SessionState.resumeFailed, saving = snapshotSaving, saved = snapshotSaved,
+        blocked = autoSaveBlockedThisSession || suspendOperationPending || suspendController == null,
+        downloadsBlocking = downloadsKeepAwake() || downloadFirstPollPending,
+        signInHold = signInHold, signInNeedsSession = signInNeedsSession,
+        browserActive = browserHandoff.active(SystemClock.elapsedRealtime()),
+        activityVisible = activityVisible, xrVisible = xrActivityVisible, screenOn = screenOn,
+    )
+
+    private fun updateAdaptiveSuspend(expired: Boolean = false, trim: Int? = null) {
+        synchronized(stopLock) {
+            val policy = adaptivePolicy()
+            when (policy.action(adaptiveTimer != null, expired, trim)) {
+                AdaptiveSuspendPolicy.Action.KEEP -> return
+                AdaptiveSuspendPolicy.Action.CANCEL -> return cancelAdaptiveSuspend()
+                AdaptiveSuspendPolicy.Action.ARM -> {
+                    val timer = object : Runnable {
+                        override fun run() {
+                            if (adaptiveTimer === this) updateAdaptiveSuspend(expired = true)
+                        }
+                    }
+                    adaptiveTimer = timer
+                    mainHandler.postDelayed(timer, policy.delaySeconds * 1000L)
+                    return
+                }
+                AdaptiveSuspendPolicy.Action.SAVE -> cancelAdaptiveSuspend()
+            }
+        }
+        if (readScreenOn()) saveSnapshot(automatic = true)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (SessionState.suspended) updateAdaptiveSuspend(trim = level)
+    }
+
     private fun updateSuspendPolicy() {
         updateSuspendPolicy(null)
     }
@@ -2921,6 +2978,7 @@ class SessionService : Service() {
             controller.cancelFreeze()
         }
         if (shouldSuspend && SessionState.suspended && !suspendOperationPending) SessionState.resumeRequested = false
+        if (shouldSuspend && SessionState.suspended) updateAdaptiveSuspend() else cancelAdaptiveSuspend()
         // A session still held after a failed suspend or resume is released by paced resumes, whatever clears or
         // sets the latch; only an explicit resume (resumeSession) restarts the pacing.
         val held = SessionState.suspended && SessionState.resumeFailed && !shouldSuspend
@@ -3162,6 +3220,14 @@ class SessionService : Service() {
                 com.droiddeck.launcher.glasses.Glasses.setVrActive(false)
                 com.droiddeck.launcher.glasses.Glasses.set3dForVr(false)
                 com.droiddeck.launcher.gpu.AutoDriverTrial.sessionEnded()
+                val slot = hibernatedSlot
+                hibernatedSlot = null
+                if (slot != null) {
+                    // Activity visibility intents stop when running clears, before teardown finishes.
+                    if (hasVisibleSurface || (SessionActivity.hasStartedScreen && activityDisplayOn())) {
+                        SessionState.autoThawSlot = slot
+                    } else SessionSnapshots.notifyHibernated(this, slot)
+                }
                 SessionState.notifyEnded(status)
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -3249,6 +3315,7 @@ class SessionService : Service() {
             SessionEvents.record("guest.exited", mapOf("status" to status))
             SessionEvents.transition(SessionPhase.STOPPING, "session.stopping", mapOf("status" to status))
             SessionState.running = false
+            cancelAdaptiveSuspend()
             automaticSave?.control?.cancelActiveSave()
             SessionSnapshots.clearFrames()
             val ended = SessionPaths.take()
@@ -3611,7 +3678,7 @@ class SessionService : Service() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
                 context.getExternalFilesDir(null)?.let { File(it, ENV_SWITCH_NAME) }
             else null
-        private const val CHANNEL_ID = "session"
+        internal const val CHANNEL_ID = "session"
         private const val NOTIFICATION_ID = 1001
         const val ACTION_STOP = "com.droiddeck.launcher.STOP_SESSION"
         private const val ACTION_CANCEL_THAW = "com.droiddeck.launcher.CANCEL_THAW"

@@ -90,6 +90,7 @@ import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInParent
@@ -595,7 +596,7 @@ internal fun LiftHero(
                         playFocused = it.hasFocus
                     }
                     .hoverable(playSrc)
-                    .onPreviewKeyEvent { e ->
+                    .onKeyEvent { e ->
                         val k = e.nativeKeyEvent
                         if (k.keyCode != KeyEvent.KEYCODE_DPAD_DOWN) false
                         else {

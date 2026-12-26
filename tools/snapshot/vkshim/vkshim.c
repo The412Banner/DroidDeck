@@ -506,6 +506,7 @@ struct obj_state {
   uint64_t import_ino;     // device memory: the dma-buf it was imported from
   int host_import;         // device memory: the process's own memory, imported (its contents come back with it)
   uint64_t export_ino;     // device memory: the dma-buf it was exported as
+  int shared_fd;           // device memory: that dma-buf, held from a checkpoint to the rebuild, plus one
   int lost;                // swapchains: rebuilt by a restore, the application must recreate it
   // Work submitted before a checkpoint is not in the snapshot; a restore treats it as done, or the
   // program would wait for it forever.
@@ -3078,6 +3079,48 @@ static int place_clear(struct obj_state *st, int alone) {
   return r;
 }
 
+static void shared_drop(struct obj_state *st) {
+  if (st->shared_fd) close(st->shared_fd - 1);
+  st->shared_fd = 0;
+}
+
+// A buffer that other programs or the compositor hold has to be the same one again when a save is cancelled:
+// nobody tells them of a new one.
+static void shared_keep(struct shim_rec *r, struct obj_state *st) {
+  shared_drop(st);
+  uint64_t ino = r->import_ino ? r->import_ino : st->export_ino;
+  if (!ino || !down.vkGetMemoryFdKHR) return;
+  VkMemoryGetFdInfoKHR gi = {VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, NULL, (VkDeviceMemory)(uintptr_t)r->made[0].handle,
+                             VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+  int fd = -1;
+  if (down.vkGetMemoryFdKHR((VkDevice)(uintptr_t)r->owner, &gi, &fd) != VK_SUCCESS || fd < 0) return;
+  struct stat sb;
+  if (fstat(fd, &sb) != 0 || dmabuf_identity((uint64_t)sb.st_ino) != ino) close(fd);
+  else st->shared_fd = fd + 1;
+}
+
+// 1 when the allocation r is about to be replayed as an import of the buffer it had. again goes into its
+// chain when the application's own has no import; the caller takes it out after the replay.
+static int shared_again(struct shim_rec *r, struct obj_state *st, VkImportMemoryFdInfoKHR *again) {
+  if (!st->shared_fd) return 0;
+  if (st->in_place) {
+    shared_drop(st);
+    return 0;
+  }
+  VkMemoryAllocateInfo *info = (VkMemoryAllocateInfo *)((struct rec_vkAllocateMemory *)r)->pAllocateInfo;
+  int fd = st->shared_fd - 1;
+  st->shared_fd = 0;
+  for (VkBaseOutStructure *s = (VkBaseOutStructure *)info->pNext; s; s = s->pNext)
+    if (s->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR) {
+      ((VkImportMemoryFdInfoKHR *)s)->fd = fd;
+      return 1;
+    }
+  *again = (VkImportMemoryFdInfoKHR){VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, info->pNext,
+                                     VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd};
+  info->pNext = again;
+  return 1;
+}
+
 static int checkpoint(void) {
   if (recs_incomplete) {
     shim_log("checkpoint: incomplete records; not saving");
@@ -3123,6 +3166,7 @@ static int checkpoint(void) {
     if (is_type(r, VK_OBJECT_TYPE_DEVICE_MEMORY) && r->made[0].live && !state_get(r->made[0].handle, 1)->host_import) {
       struct obj_state *st = state_get(r->made[0].handle, 1);
       saved_drop(st);
+      shared_keep(r, st);
       st->taken = 0;
       st->in_place = st->address && st->mapped && (uint64_t)(uintptr_t)st->mapped == st->address + st->map_offset;
       if (st->in_place ||
@@ -4267,14 +4311,23 @@ static int restore(int alone) {
                      (unsigned long long)(i < r->nmade ? r->made[i].handle : 0));
       }
       // What comes after an object that could not be made again may depend on it: the rebuild stops there.
-      int imported = is_type(r, VK_OBJECT_TYPE_DEVICE_MEMORY) ? reimport(r) : 0;
       struct obj_state *placed = is_type(r, VK_OBJECT_TYPE_DEVICE_MEMORY) && r->made[0].live ? state_get(r->made[0].handle, 0) : NULL;
+      VkImportMemoryFdInfoKHR again = {0};
+      if (placed && !alone) shared_drop(placed);
+      int shared_fd = placed && placed->shared_fd ? placed->shared_fd - 1 : -1;
+      int same = placed && shared_again(r, placed, &again);
+      if (!same) shared_fd = -1;
+      int imported = same ? 1 : is_type(r, VK_OBJECT_TYPE_DEVICE_MEMORY) ? reimport(r) : 0;
       if (placed && placed->in_place && place_clear(placed, alone) != 0) {
         shim_log("restore: the place of memory %llx was not cleared", (unsigned long long)r->made[0].handle);
+        if (shared_fd >= 0) close(shared_fd);
         failures++;
         break;
       }
-      if (imported < 0 || replay_create(r) != 0) {
+      int made = imported < 0 ? -1 : replay_create(r);
+      if (again.sType) ((VkMemoryAllocateInfo *)((struct rec_vkAllocateMemory *)r)->pAllocateInfo)->pNext = again.pNext;
+      if (made != 0) {
+        if (shared_fd >= 0) close(shared_fd);
         failures++;
         break;
       }
@@ -4283,7 +4336,8 @@ static int restore(int alone) {
       }
       if (is_type(r, VK_OBJECT_TYPE_DEVICE_MEMORY) && r->made[0].live) {
         // memory made anew in place of an import gets its saved contents too
-        if (!imported && restore_memory(r) != 0) {
+        if (same && !placed->mapped) saved_drop(placed);
+        else if ((!imported || same) && restore_memory(r) != 0) {
           failures++;
           break;
         }
@@ -4306,6 +4360,8 @@ static int restore(int alone) {
     }
   }
   libraries_drop();
+  for (size_t i = 0; i < scap; i++)
+    if (stab[i].handle) shared_drop(&stab[i].st);
   // descriptor writes and command buffers once every object exists
   if (!failures) {
     updates_prune();
