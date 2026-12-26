@@ -28,9 +28,14 @@ class AutoDriverTrialTest {
         AutoDriverTrial.begin(context, "banner@r5", "Banners r5", "new-display", "new-linux", "old-display", "old-linux")
     }
 
-    private fun session() = AutoDriverTrial.sessionStarting(context, "new-display", "new-linux")
+    private val icd = "/drivers/new-linux/icd.json"
+
+    private fun session() = AutoDriverTrial.sessionStarting(context, "new-display", "new-linux", icd)
 
     private val gone = AutoDriverTrial.GAME_GONE_MS
+
+    private fun crashed(status: Int? = 134, frameSeen: Boolean = false, stopping: Boolean = false, loaded: String = icd) =
+        AutoDriverTrial.guestExited(status?.let { "$it\n$loaded\n" }, frameSeen, stopping)
 
     private fun ended(shown: Boolean = false) = AutoDriverTrial.sessionEnded(context, shown)
 
@@ -73,6 +78,77 @@ class AutoDriverTrialTest {
         assertEquals("banner@r5", AutoDriverTrial.current(context)?.release)
     }
 
+    @Test fun sessionsThatCrashBeforeTheirFirstFrameRollBack() {
+        repeat(2) {
+            assertNull(AutoDriverTrial.rollbackDue(context))
+            AutoDriverTrial.displayStarting(context, "new-display")
+            session()
+            AutoDriverTrial.observe(0, running = false, shown = false)
+            crashed()
+            ended()
+        }
+        val trial = AutoDriverTrial.rollbackDue(context)!!
+        AutoDriverTrial.rollBack(context, trial)
+        assertEquals("old-linux", SessionPrefs.linuxDriver(context))
+        assertEquals(setOf("banner@r5"), AutoDriverTrial.bad(context))
+    }
+
+    @Test fun aCrashThatTookAGameWithItCountsOnce() {
+        session()
+        AutoDriverTrial.observe(0, running = true, shown = false)
+        crashed()
+        ended()
+        assertEquals(1, AutoDriverTrial.current(context)?.failed)
+    }
+
+    @Test fun aGameCountedWhileGamescopeWasEndingIsNotCountedAgain() {
+        session()
+        gameCrashes()
+        crashed()
+        ended()
+        assertEquals(1, AutoDriverTrial.current(context)?.failed)
+    }
+
+    @Test fun aStartCrashStaysCountedWhenTheNextSessionStartsBeforeTheOldOneEnds() {
+        AutoDriverTrial.displayStarting(context, "new-display")
+        session()
+        crashed()
+        assertEquals(1, AutoDriverTrial.current(context)?.failed)
+        session()
+        ended()
+        assertEquals(1, AutoDriverTrial.current(context)?.failed)
+    }
+
+    @Test fun onlyACrashWithoutAFrameOrAStopCounts() {
+        fun failures(status: Int?, frameSeen: Boolean = false, stopping: Boolean = false): Int {
+            val before = AutoDriverTrial.current(context)!!.failed
+            session()
+            crashed(status, frameSeen, stopping)
+            ended()
+            return AutoDriverTrial.current(context)!!.failed - before
+        }
+        for (status in listOf(132, 134, 135, 136, 139)) assertEquals(1, failures(status))
+        for (status in listOf(null, 0, 1, 127, 130, 137, 143)) assertEquals(0, failures(status))
+        assertEquals(0, failures(134, frameSeen = true))
+        assertEquals(0, failures(134, stopping = true))
+    }
+
+    @Test fun aStartThatNeverReachedTheGuestDoesNotRepeatAnEarlierCrash() {
+        session()
+        crashed()
+        ended()
+        session()
+        ended()
+        assertEquals(1, AutoDriverTrial.current(context)?.failed)
+    }
+
+    @Test fun aStartCrashOnOtherDriversDoesNotCount() {
+        AutoDriverTrial.sessionStarting(context, "new-display", "another-linux", icd)
+        crashed()
+        ended()
+        assertEquals(0, AutoDriverTrial.current(context)?.failed)
+    }
+
     @Test fun twoGamesThatDieAtStartRollBackAndMarkTheReleaseBad() {
         session()
         gameCrashes()
@@ -111,7 +187,7 @@ class AutoDriverTrialTest {
     }
 
     @Test fun gamesOnOtherDriversDoNotCountTowardsTheTrial() {
-        AutoDriverTrial.sessionStarting(context, "old-display", "new-linux")
+        AutoDriverTrial.sessionStarting(context, "old-display", "new-linux", icd)
         AutoDriverTrial.observe(0, running = true, shown = true)
         AutoDriverTrial.observe(2_000 + gone, running = false, shown = false)
         ended()
@@ -250,6 +326,36 @@ class AutoDriverTrialTest {
         AutoDriverTrial.observe(0, running = true, shown = true)
         AutoDriverTrial.observe(proven - 2_000, running = true, shown = true)
         ended(shown = true)
+        assertEquals(1, AutoDriverTrial.current(context)?.failed)
+    }
+
+    @Test fun aStartCrashIsNotCountedWhenTheSessionLoadedAnotherDriver() {
+        for (loaded in listOf("/usr/local/share/vkbridge/droidbridge_icd.json", "/usr/share/vulkan/icd.d/freedreno_icd.json", "")) {
+            session()
+            crashed(loaded = loaded)
+            ended()
+        }
+        AutoDriverTrial.sessionStarting(context, "new-display", "new-linux", null)
+        crashed(loaded = "")
+        AutoDriverTrial.guestExited("134", frameSeen = false, stopping = false)
+        ended()
+        assertEquals(0, AutoDriverTrial.current(context)?.failed)
+        assertNull(AutoDriverTrial.rollbackDue(context))
+    }
+
+    @Test fun oneStartCrashIsNeverStoredAsTwoFailures() {
+        val prefs = context.getSharedPreferences("gpu_auto_trial", Context.MODE_PRIVATE)
+        session()
+        AutoDriverTrial.displayStarting(context, "new-display")
+        val stored = mutableListOf<Int>()
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { p, _ -> stored += p.getInt("failed", 0) }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        crashed()
+        prefs.unregisterOnSharedPreferenceChangeListener(listener)
+        assertTrue(stored.isNotEmpty())
+        assertTrue(stored.all { it == 1 })
+        assertEquals(1, AutoDriverTrial.current(context)?.failed)
+        ended()
         assertEquals(1, AutoDriverTrial.current(context)?.failed)
     }
 }

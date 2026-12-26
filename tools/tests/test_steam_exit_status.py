@@ -4,6 +4,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+import unittest.mock
 
 
 SESSION = Path(__file__).resolve().parents[1] / 'linuxfs/overlay/usr/local/bin/droiddeck-session'
@@ -105,6 +106,20 @@ echo "cleanup $?"
         result = self.run_session(0, report=False, output=True)
         self.assertEqual(result.returncode, 0)
         self.assertIn('== gamescope ended (status 0) before the Steam session reported an exit', result.stdout)
+
+    def test_the_app_learns_only_of_a_compositor_that_ended_first(self):
+        for report, icd, expected in ((False, '/drivers/pair.json', '134\n/drivers/pair.json\n'), (False, '', '134\n\n'),
+                                      (True, '/drivers/pair.json', None)):
+            with tempfile.TemporaryDirectory() as directory, \
+                    unittest.mock.patch.dict(os.environ, DD_LAUNCH_DIR=directory, dd_session_icd=icd):
+                self.assertEqual(self.run_session(0, compositor_status=134, report=report), 134)
+                saved = Path(directory) / 'gamescope-status'
+                self.assertEqual(saved.read_text() if saved.exists() else None, expected)
+
+    def test_a_launch_folder_that_is_gone_changes_nothing(self):
+        with unittest.mock.patch.dict(os.environ, DD_LAUNCH_DIR='/nonexistent'):
+            result = self.run_session(0, compositor_status=134, report=False, output=True)
+        self.assertEqual((result.returncode, result.stderr), (134, ''))
 
     def test_reported_steam_exit_is_not_logged_as_an_early_compositor_end(self):
         for status in (0, 139):

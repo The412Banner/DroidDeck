@@ -318,6 +318,9 @@ run_gamescope() {
     [ "$child_status" -eq 0 ] || return "$child_status"
   else
     echo "== gamescope ended (status $compositor_status) before the Steam session reported an exit"
+    if [ -d "${DD_LAUNCH_DIR:-}" ]; then
+      printf '%s\n%s\n' "$compositor_status" "${dd_session_icd:-}" > "$DD_LAUNCH_DIR/gamescope-status.tmp" && mv -f "$DD_LAUNCH_DIR/gamescope-status.tmp" "$DD_LAUNCH_DIR/gamescope-status"
+    fi
     if [ "${DROIDDECK_ENHANCED_DIAGNOSTICS:-0}" = 1 ]; then
       printf 'DROIDDECK_DIAGNOSTICS event=session_exit compositor_status=%s steam_status=unavailable\n' "$compositor_status"
     fi
@@ -500,6 +503,7 @@ if [ "${DD_VKBRIDGE:-0}" = 1 ]; then
   fi
   unset dd_vkb_icd dd_vkb_missing
 fi
+dd_session_icd=${VK_DRIVER_FILES:-${VK_ICD_FILENAMES:-}}
 # Session snapshots: every Vulkan program loads the snapshot shim, which loads the session's driver
 # and can rebuild its objects after a restore. The Mali bridge keeps its state in the app instead.
 dd_shim_icd=/usr/local/lib/droiddeck-snapshot/vkshim_icd.json

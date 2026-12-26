@@ -14,6 +14,7 @@ object AutoDriverTrial {
     const val GAME_PROVEN_MS = 30_000L
     const val GAME_GONE_MS = 6_000L
     private const val WATCH_EVERY_MS = 2_000L
+    private val CRASH_STATUSES = setOf(4, 6, 7, 8, 11).map { 128 + it }.toSet()
 
     class Trial(
         val release: String, val name: String,
@@ -57,6 +58,9 @@ object AutoDriverTrial {
     @Volatile private var app: Context? = null
     @Volatile private var watching: Trial? = null
     private var watch = GameWatch()
+    private var startCrashed = false
+    private var pairIcd: String? = null
+    private var gameFailed = false
     @Volatile internal var generation = 0
         private set
 
@@ -112,11 +116,14 @@ object AutoDriverTrial {
         p.edit().putInt("failed", maxOf(0, p.getInt("failed", 0) - 1)).putBoolean("displayPending", false).commit()
     }
 
-    fun sessionStarting(context: Context, display: String, linux: String) {
+    fun sessionStarting(context: Context, display: String, linux: String, linuxIcd: String?) {
         val trial = current(context)
         synchronized(this) {
             watching = null
             watch = GameWatch()
+            startCrashed = false
+            gameFailed = false
+            pairIcd = linuxIcd
             if (trial == null || trial.display != display || trial.linux != linux) return
             app = context.applicationContext
             watching = trial
@@ -128,6 +135,20 @@ object AutoDriverTrial {
     fun sessionReady() {
         val context = app ?: return
         if (watching != null) displaySurvived(context)
+    }
+
+    fun guestExited(gamescopeReport: String?) =
+        guestExited(gamescopeReport, SessionState.firstFrameSeen, !SessionState.running || SessionState.stopRequested)
+
+    @Synchronized
+    internal fun guestExited(gamescopeReport: String?, frameSeen: Boolean, stopping: Boolean) {
+        val context = app ?: return
+        val trial = watching ?: return
+        val (status, icd) = gamescopeReport?.lines()?.takeIf { it.size >= 2 } ?: return
+        if (icd.isEmpty() || icd != pairIcd) return
+        if (gameFailed || startCrashed || status.toIntOrNull() !in CRASH_STATUSES || frameSeen || stopping) return
+        startCrashed = true
+        launchFailed(context, trial, "gamescope crashed before its first frame")
     }
 
     fun sessionEnded() {
@@ -187,17 +208,24 @@ object AutoDriverTrial {
 
     @Synchronized
     private fun gameFailed(context: Context, trial: Trial) {
+        gameFailed = true
+        if (!startCrashed) launchFailed(context, trial, "a game did not get running")
+    }
+
+    @Synchronized
+    private fun launchFailed(context: Context, trial: Trial, what: String) {
         val p = prefs(context)
         if (p.getString("release", null) != trial.release) return
-        val failed = p.getInt("failed", 0) + 1
-        Log.w(TAG, "${p.getString("release", "")}: a game did not get running ($failed)")
-        p.edit().putInt("failed", failed).commit()
+        val counted = p.getInt("failed", 0) - if (p.getBoolean("displayPending", false)) 1 else 0
+        val failed = maxOf(0, counted) + 1
+        Log.w(TAG, "${trial.release}: $what ($failed)")
+        p.edit().putInt("failed", failed).putBoolean("displayPending", false).commit()
     }
 
     fun rollbackDue(context: Context): Trial? = current(context)?.takeIf { it.failed >= FAILED_LAUNCHES_BEFORE_ROLLBACK }
 
     fun rollBack(context: Context, trial: Trial) {
-        Log.w(TAG, "${trial.release} did not get a game running in ${trial.failed} tries; restoring the previous drivers")
+        Log.w(TAG, "${trial.release} failed ${trial.failed} launches; restoring the previous drivers")
         if (SessionPrefs.androidDriver(context) == trial.display) SessionPrefs.setAndroidDriver(context, trial.previousDisplay)
         if (SessionPrefs.linuxDriver(context) == trial.linux) SessionPrefs.setLinuxDriver(context, trial.previousLinux)
         val bad = bad(context) + trial.release

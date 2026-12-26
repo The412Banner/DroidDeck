@@ -1171,6 +1171,10 @@ class SessionService : Service() {
                 return@startUncounted
             }
             val program = programStatus(sessionRoot)
+            val gamescope = runCatching { File(sessionRoot, GAMESCOPE_STATUS).takeIf { it.isFile && it.length() <= 4096 }?.readText() }.getOrNull()
+            synchronized(stopLock) {
+                if (gen == sessionGen) com.droiddeck.launcher.gpu.AutoDriverTrial.guestExited(gamescope)
+            }
             Log.i(TAG, "session ended: $status" + if (program != null) " (program $program)" else "")
             // A committed dump ends the processes before reporting success.
             val code = program ?: status ?: -1
@@ -1462,13 +1466,16 @@ class SessionService : Service() {
         }
         val linuxDriverId = SessionPrefs.linuxDriver(this)
         SessionState.runtimeDriver = linuxDriverId
+        val bridge = com.droiddeck.launcher.core.DeviceSupport.vkBridge(this)
+        val foundIcd = runCatching { LinuxVulkanDriver.resolveIcdPath(this, linuxDriverId) }
         com.droiddeck.launcher.gpu.AutoDriverTrial.sessionStarting(
             this,
             com.droiddeck.launcher.wayland.CompositorHost.displayChoice.takeIf { com.droiddeck.launcher.wayland.CompositorHost.isStarted }
                 ?: SessionPrefs.androidDriver(this),
             linuxDriverId,
+            foundIcd.getOrNull(),
         )
-        val bridge = com.droiddeck.launcher.core.DeviceSupport.vkBridge(this)
+        val linuxIcd = if (bridge || venus) null else foundIcd.getOrThrow()
         val systemDriverSteamPath = SessionPrefs.systemDriverSteamPath(bridge, venus, linuxDriverId)
         if (systemDriverSteamPath) {
             SystemVulkanDriver.addEnvironment(this, guest)
@@ -1480,8 +1487,7 @@ class SessionService : Service() {
         com.droiddeck.launcher.wayland.WaylandCompositor.nativeSetDisplayBufferDriver(
             !bridge && !venus && LinuxVulkanDriverManager(this).rendersToDisplayBuffers(linuxDriverId),
         )
-        (if (bridge || venus) null else LinuxVulkanDriver.resolveIcdPath(this, linuxDriverId))
-            ?.let { guest.add(LinuxVulkanDriver.ENV + "=" + it) }
+        linuxIcd?.let { guest.add(LinuxVulkanDriver.ENV + "=" + it) }
         // DroidDeck-Bionic games load an Android driver build; this is the one the display uses, for a runtime driver
         // that has none.
         guest.add("DROIDDECK_DISPLAY_DRIVER=" + com.droiddeck.launcher.gpu.TurnipDriver(this).effectiveId())
@@ -2752,14 +2758,16 @@ class SessionService : Service() {
 
     private var launchWatcher: android.os.FileObserver? = null
 
-    private fun programStatus(dir: File): Int? =
-        runCatching { File(dir, RUN_STATUS).readText().trim().toInt() }.getOrNull()
+    private fun programStatus(dir: File): Int? = savedStatus(dir, RUN_STATUS)
+
+    private fun savedStatus(dir: File, name: String): Int? =
+        runCatching { File(dir, name).takeIf { it.isFile && it.length() <= 16 }?.readText()?.trim()?.toInt() }.getOrNull()
 
     private fun watchLaunchRequests(dir: File) {
         launchWatcher?.stopWatching()
         listOf("steam-sleep", "steam-sleep-state", "steam-sleep-ready", "steam-wake", "steam-wake.tmp",
             "steam-native-sleep", "steam-native-sleep.tmp", "steam-native-ready", "steam-native-ready.tmp",
-            RUN_STATUS, "$RUN_STATUS.tmp", "epic-game", "epic-game.tmp", com.droiddeck.launcher.stores.epic.EpicClient.PLAYING,
+            RUN_STATUS, "$RUN_STATUS.tmp", GAMESCOPE_STATUS, "$GAMESCOPE_STATUS.tmp", "epic-game", "epic-game.tmp", com.droiddeck.launcher.stores.epic.EpicClient.PLAYING,
             com.droiddeck.launcher.stores.epic.EpicClient.OPEN, com.droiddeck.launcher.stores.epic.EpicClient.FOCUSED_APP
         ).forEach { File(dir, it).delete() }
         val gen = sessionGen
@@ -3748,6 +3756,7 @@ class SessionService : Service() {
         const val MODE_RUN = "run"
         const val EXTRA_PROGRAM = "program"
         private const val RUN_STATUS = "run-status"
+        private const val GAMESCOPE_STATUS = "gamescope-status"
         const val EXTRA_PROGRAM_ARGS = "programArgs"
         const val EXTRA_STEAM_UI = "steamUi"
         const val EXTRA_STEAM_URL = "steamUrl"
