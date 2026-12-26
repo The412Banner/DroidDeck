@@ -75,7 +75,8 @@ object DriverPairs {
         fun suits(gpu: GpuInfo) = when {
             // The system-driver family covers PowerVR and Xclipse; RADV is only for the Xclipse.
             key == NAD_RADV_XCLIPSE || key == NAD_RADV_XCLIPSE_UPSTREAM ->
-                gpu.family == Family.POWERVR && gpu.name.contains("Xclipse", ignoreCase = true)
+                gpu.family == Family.POWERVR && gpu.name.contains("Xclipse", ignoreCase = true) &&
+                    (key == NAD_RADV_XCLIPSE_UPSTREAM || !xclipseNeedsUpstream(gpu.name))
             // One binary for Mali v9-v13, not the older G52/G76 in the Job Manager family.
             key == NAD_MALI_KBASE -> gpu.family.mali && GpuInfo.maliKbaseCovered(gpu.name)
             key in DEVICE_BUILDS -> gpu.family.mali && GpuInfo.maliNumber(gpu.name) == DEVICE_BUILDS[key]

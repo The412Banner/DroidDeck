@@ -207,12 +207,25 @@ class DriverPairsTest {
         assertTrue(g720.complete)
         assertTrue(g720.suits(GpuInfo("Mali-G720", 0, Family.MALI_G720, "", false)))
         assertFalse(g720.suits(gpu(740)))
-        assertTrue(radv.suits(GpuInfo("Xclipse", 0, Family.POWERVR, "", false)))
+        assertTrue(radv.suits(GpuInfo("Samsung Xclipse 940", 0, Family.POWERVR, "", false)))
         assertFalse("RADV is not for a PowerVR Pixel", radv.suits(GpuInfo("PowerVR", 0, Family.POWERVR, "", false)))
         assertTrue(DriverPairs.isNonAdreno("PanVK-Mali-G720"))
         assertTrue(DriverPairs.isNonAdreno("RADV-Xclipse-2"))
         assertFalse(DriverPairs.isNonAdreno("DD-Turnip-v0.1.0"))
         assertFalse(DriverPairs.isNonAdreno(null))
+    }
+
+    @Test
+    fun anXclipsePairSuitsOnlyTheModelsItsBuildDrives() {
+        val asset = { id: String -> TurnipReleases.Asset("Non-Adreno", id.lowercase(), "$id-Pair.zip", "https://example/$id", 9_000_000,
+            false, "label", "0".repeat(64), DriverPairs.nonAdreno(id), bundle = true) }
+        val pairs = DriverPairs.from(TurnipReleases.Check(listOf(asset("RADV-Xclipse"), asset("RADV-Xclipse-upstream")), emptyList(), emptyList(), 0L))
+        fun suiting(name: String) = pairs.filter { it.suits(GpuInfo(name, 0, Family.POWERVR, "", false)) }.map { it.key }.toSet()
+        for (name in listOf("Samsung Xclipse 530", "Samsung Xclipse 920", "Samsung Xclipse 940"))
+            assertEquals(name, setOf(DriverPairs.NAD_RADV_XCLIPSE, DriverPairs.NAD_RADV_XCLIPSE_UPSTREAM), suiting(name))
+        for (name in listOf("Samsung Xclipse 540", "Samsung Xclipse 550", "Samsung Xclipse 950", "Samsung Xclipse 960", "Xclipse"))
+            assertEquals(name, setOf(DriverPairs.NAD_RADV_XCLIPSE_UPSTREAM), suiting(name))
+        assertEquals(emptySet<String>(), suiting("PowerVR"))
     }
 
     @Test
