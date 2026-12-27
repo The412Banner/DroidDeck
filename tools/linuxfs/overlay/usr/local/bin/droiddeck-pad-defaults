@@ -723,41 +723,164 @@ USB Emulation Devices/Show Infinity Base = @(Ctrl+I)
 
 DOLPHIN_APPIMAGE = "/opt/appimages/dolphin.AppImage"
 DOLPHIN_DATA = "/usr/share/dolphin-emu"
+APPIMAGE_TOOL = "/usr/local/bin/droiddeck-fex"
+DOLPHIN_UNPACK_SECONDS = 600
+DOLPHIN_WAIT_SECONDS = 30
+DOLPHIN_REFUSED = DOLPHIN_DATA + ".refused"
+dolphin_refused = None
+dolphin_failure = None
 
 
-def dolphin_data():
-    import shutil, subprocess, tempfile
+def dolphin_stamp():
     try:
         st = os.stat(DOLPHIN_APPIMAGE)
     except OSError:
-        return
-    stamp = "%d:%d" % (st.st_size, int(st.st_mtime))
-    marker = os.path.join(DOLPHIN_DATA, ".droiddeck-from")
+        return None
+    return "%d:%d" % (st.st_size, int(st.st_mtime))
+
+
+def refused_dolphin(stamp):
+    if dolphin_refused == stamp:
+        return True
     try:
-        if open(marker).read() == stamp and os.path.isfile(os.path.join(DOLPHIN_DATA, "Sys/GC/font_western.bin")):
-            return
+        with open(DOLPHIN_REFUSED) as f:
+            return f.read() == stamp
+    except OSError:
+        return False
+
+
+def refuse_dolphin(stamp, for_later_programs=True):
+    global dolphin_refused
+    dolphin_refused = stamp
+    if not for_later_programs:
+        return
+    try:
+        if stamp:
+            with open(DOLPHIN_REFUSED, "w") as f:
+                f.write(stamp)
+        else:
+            os.unlink(DOLPHIN_REFUSED)
     except OSError:
         pass
-    work = tempfile.mkdtemp(prefix="dolphin-data-", dir="/tmp")
+
+
+def dolphin_data_from(stamp):
     try:
-        subprocess.run([DOLPHIN_APPIMAGE, "--appimage-extract", "usr/share/dolphin-emu/*"], cwd=work,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600)
-        src = os.path.join(work, "squashfs-root/usr/share/dolphin-emu")
-        if not os.path.isfile(os.path.join(src, "Sys/GC/font_western.bin")):
+        with open(os.path.join(DOLPHIN_DATA, ".droiddeck-from")) as f:
+            return f.read() == stamp and os.path.isfile(os.path.join(DOLPHIN_DATA, "Sys/GC/font_western.bin"))
+    except OSError:
+        return False
+
+
+def start_dolphin_unpacker(work, lock):
+    import subprocess
+    return subprocess.Popen([APPIMAGE_TOOL, "extract", DOLPHIN_APPIMAGE], cwd=work, start_new_session=True,
+                            pass_fds=(lock,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def dolphin_unpacked(unpacker):
+    import signal
+    done = False
+    try:
+        done = unpacker.wait(timeout=DOLPHIN_UNPACK_SECONDS) == 0
+        return done
+    finally:
+        if not done:
+            try:
+                os.killpg(unpacker.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            unpacker.wait()
+
+
+def lock_dolphin_data(lock):
+    import fcntl, signal
+
+    def waited_long_enough(*_):
+        raise TimeoutError
+
+    former = signal.signal(signal.SIGALRM, waited_long_enough)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, DOLPHIN_WAIT_SECONDS)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        return True
+    except TimeoutError:
+        return False
+    finally:
+        signal.signal(signal.SIGALRM, former)
+
+
+def dolphin_leftovers():
+    return glob.glob(os.path.join(glob.escape(os.path.dirname(DOLPHIN_DATA)), ".dolphin-data-*"))
+
+
+def clear_dolphin_work(work):
+    import shutil
+    if os.path.lexists(DOLPHIN_DATA) or not os.path.lexists(os.path.join(work, "old")):
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def place_dolphin_data(new, old):
+    if os.path.lexists(DOLPHIN_DATA):
+        os.rename(DOLPHIN_DATA, old)
+    try:
+        os.rename(new, DOLPHIN_DATA)
+    except OSError:
+        if os.path.lexists(old):
+            os.rename(old, DOLPHIN_DATA)
+        raise
+
+
+def dolphin_data():
+    import subprocess, tempfile
+    global dolphin_failure
+    unpacked = False
+    stamp = dolphin_stamp()
+    if stamp is None or (dolphin_data_from(stamp) or refused_dolphin(stamp)) and not dolphin_leftovers():
+        return
+    lock = work = unpacker = None
+    try:
+        parent = os.path.dirname(DOLPHIN_DATA)
+        lock = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+        if not lock_dolphin_data(lock):
+            return
+        for left in dolphin_leftovers():
+            saved = os.path.join(left, "old")
+            if os.path.lexists(saved) and not os.path.lexists(DOLPHIN_DATA):
+                os.rename(saved, DOLPHIN_DATA)
+            clear_dolphin_work(left)
+        stamp = dolphin_stamp()
+        if stamp is None or dolphin_data_from(stamp) or refused_dolphin(stamp):
+            return
+        work = tempfile.mkdtemp(prefix=".dolphin-data-", dir=parent)
+        new = os.path.join(work, "squashfs-root/usr/share/dolphin-emu")
+        unpacker = start_dolphin_unpacker(work, lock)
+        if not dolphin_unpacked(unpacker) or not os.path.isfile(os.path.join(new, "Sys/GC/font_western.bin")):
+            refuse_dolphin(stamp)
             print("droiddeck-pad-defaults: Dolphin: could not unpack its data from the AppImage")
             return
-        new = DOLPHIN_DATA + ".new"
-        shutil.rmtree(new, ignore_errors=True)
-        shutil.move(src, new)
+        unpacked = True
         with open(os.path.join(new, ".droiddeck-from"), "w") as f:
             f.write(stamp)
-        shutil.rmtree(DOLPHIN_DATA, ignore_errors=True)
-        os.rename(new, DOLPHIN_DATA)
+        place_dolphin_data(new, os.path.join(work, "old"))
+        refuse_dolphin(None)
         print("droiddeck-pad-defaults: Dolphin: its data (fonts, per-game fixes) in " + DOLPHIN_DATA)
     except (OSError, subprocess.SubprocessError) as e:
-        print("droiddeck-pad-defaults: Dolphin: unpacking its data failed: %s" % e)
+        if unpacker is not None:
+            clear_dolphin_work(work)
+            refuse_dolphin(stamp, for_later_programs=not unpacked)
+        failure = "%s: %s" % (type(e).__name__, e.strerror if isinstance(e, OSError) else e)
+        if failure != dolphin_failure:
+            print("droiddeck-pad-defaults: Dolphin: unpacking its data failed: " + failure)
+        dolphin_failure = failure
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        if work:
+            clear_dolphin_work(work)
+        if lock is not None:
+            os.close(lock)
 
 
 def dolphin():
@@ -1273,9 +1396,13 @@ def run_all():
 
 # --every SECONDS: again at that interval, for emulators set up while the desktop runs. One process
 # for the whole desktop session rather than a shell loop starting a new one each time.
-sys.stdout.reconfigure(line_buffering=True)
-run_all()
-if len(sys.argv) == 3 and sys.argv[1] == "--every":
-    while True:
-        time.sleep(float(sys.argv[2]))
-        run_all()
+if __name__ == "__main__":
+    sys.stdout.reconfigure(line_buffering=True)
+    repeats = len(sys.argv) == 3 and sys.argv[1] == "--every"
+    if repeats:
+        refuse_dolphin(None)
+    run_all()
+    if repeats:
+        while True:
+            time.sleep(float(sys.argv[2]))
+            run_all()
