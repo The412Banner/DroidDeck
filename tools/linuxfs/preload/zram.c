@@ -59,6 +59,8 @@
 #define ZR_SPILL_CHUNK (8UL << 20)
 #define ZR_READERS 3
 #define ZR_READ_CHUNK (4UL << 20)
+#define ZR_ROOM (96L << 10)  // kB
+#define ZR_ROOM_WAIT 300      // ms
 #define ZR_READ_IOV 64
 #define ZR_SPILL_RUNS ((16UL << 20) / sizeof(struct zr_run))
 #define ZR_SPILL_TIDS 8192
@@ -400,6 +402,22 @@ static int zr_may_read(void) {
   if (n < 1) return 1;
   text[n] = 0;
   return zr_field(text, "MemFree:") >= (long)keep;
+}
+
+// Read back faster than Android makes room, memory leaves nothing free, and Android ends programs over that. A reader
+// waits for ZR_ROOM_WAIT at most in one wake, and only while pieces are left; returns its time so far.
+static int zr_await_room(int waited, const unsigned long *next, unsigned long total) {
+  char text[160];
+  while (waited < ZR_ROOM_WAIT && __atomic_load_n(next, __ATOMIC_ACQUIRE) < total) {
+    long n = zr_read_text(ZR_MEMINFO, text, sizeof(text) - 1);
+    if (n < 1) break;
+    text[n] = 0;
+    if (zr_field(text, "MemFree:") >= ZR_ROOM) break;
+    struct { long sec, nsec; } wait = {0, 5000000};
+    zr_sys(SYS_nanosleep, &wait, 0);
+    waited += 5;
+  }
+  return waited;
 }
 
 static void zr_read_back(int pagemap, unsigned long start, unsigned long end) {
@@ -999,7 +1017,9 @@ static int zr_readv(struct iovec *iov, int count, unsigned long off) {
 // reader's page faults overlap another's wait for storage.
 static void zr_read_part(void) {
   struct iovec iov[ZR_READ_IOV];
+  int waited = 0;
   while (!__atomic_load_n(&zr_job.failed, __ATOMIC_ACQUIRE)) {
+    waited = zr_await_room(waited, &zr_job.next, zr_job.total);
     unsigned long at = __atomic_fetch_add(&zr_job.next, ZR_READ_CHUNK, __ATOMIC_ACQ_REL);
     if (at >= zr_job.total) return;
     unsigned long end = zr_job.total - at > ZR_READ_CHUNK ? at + ZR_READ_CHUNK : zr_job.total;
