@@ -1703,6 +1703,7 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
                         oscMode = oscMode,
                         controller = controllerSettings,
                         updates = updates.state(),
+                        protonUpdates = protons.protonRows.any { it.update != null },
                         phantomProcessStatus = phantomProcessStatus,
                         showPhantomGate = showPhantomGate,
                         orientation = orientation,
@@ -4460,6 +4461,7 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
                 refresh()
                 com.droiddeck.launcher.agent.AgentHost.refresh(this)
                 if (ok == true && LinuxRuntime.isInstalled(this)) { protons.checkUpdates(); protons.ensureSteamClient() }
+                else protons.refreshProtons()
                 if (autoSteamPending) { autoSteamPending = false; autoStartSteam() }
             }
         }, "runtime-operation").start()

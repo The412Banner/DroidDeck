@@ -10,6 +10,7 @@ import com.droiddeck.launcher.core.FileUtils
 import com.droiddeck.launcher.runtime.LinuxRuntime
 import com.droiddeck.launcher.runtime.NativeGuest
 import com.droiddeck.launcher.storage.SteamStorage
+import com.droiddeck.launcher.storage.StorageScan
 import com.droiddeck.launcher.stores.steam.SteamClient
 import java.io.File
 import java.util.Locale
@@ -19,7 +20,7 @@ import org.json.JSONObject
 object ProtonExtras {
     private const val TAG = "ProtonExtras"
     internal const val REMOVED = ".droiddeck-proton-gone"
-    private const val NEED_BYTES = 4L * 1024 * 1024 * 1024
+    internal const val NEED_BYTES = 4L * 1024 * 1024 * 1024
     private const val RELEASE_PAGE_SIZE = 15
     private const val RELEASES = "https://api.github.com/repos/%s/releases?per_page=$RELEASE_PAGE_SIZE&page=%d"
     private const val RELEASE_PAGES = 5
@@ -51,6 +52,8 @@ object ProtonExtras {
     const val OWN = "droiddeck"
     const val BIONIC = "bionic"
     const val ANTICHEAT = "anticheat"
+    private const val GUEST_BUSY = 4
+    internal const val DOWNLOAD_RESERVE = 512L * 1024 * 1024
 
     val tools = listOf(
         Tool("ge", "GE-Proton", "GE-Proton", "GloriousEggroll/proton-ge-custom", Regex("aarch64\\.tar\\.(gz|xz)$")),
@@ -531,6 +534,13 @@ object ProtonExtras {
         }
     }
 
+    internal fun roomFor(context: Context, download: Long): Boolean {
+        val free = StatFs(LinuxRuntime.rootDir(context).path).availableBytes
+        val unpack = NEED_BYTES + download
+        return free >= unpack || free >= download + DOWNLOAD_RESERVE &&
+            free + StorageScan.measure(File(toolsDir(context), ".droiddeck-download/unpacked")) >= unpack
+    }
+
     private fun prefetchNow(context: Context, tool: Tool, onProgress: (String, Int) -> Unit): String? {
         archiveRejected = false
         var answered = false
@@ -569,7 +579,7 @@ object ProtonExtras {
         }
         if (asset.size > 0 && archive.length() > asset.size) archive.delete()
         val missing = (asset.size - Downloader.completedBytes(archive, asset.sha256)).coerceAtLeast(0L)
-        if (StatFs(LinuxRuntime.rootDir(context).path).availableBytes < NEED_BYTES + missing) {
+        if (!roomFor(context, missing)) {
             return context.getString(R.string.pextra_no_space, tool.name)
         }
 
@@ -631,7 +641,8 @@ object ProtonExtras {
                 }
             }
             val status = child.waitFor()
-            if (status != 0) context.getString(R.string.pextra_install_failed, tool.name, status)
+            if (status == GUEST_BUSY) context.getString(R.string.pextra_busy)
+            else if (status != 0) context.getString(R.string.pextra_install_failed, tool.name, status)
             else {
                 archive.delete()
                 unqueue(context, tool)

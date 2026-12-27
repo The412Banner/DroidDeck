@@ -1,11 +1,14 @@
 #!/usr/bin/python3
+import fcntl
 import hashlib
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -13,6 +16,9 @@ RELEASES = "https://api.github.com/repos/%s/releases"
 RELEASE_PAGE_SIZE = 15
 RELEASE_PAGES = 5
 NO_BUILD = 3
+BUSY = 4
+BUSY_WAIT = 120
+REPLACED = ".replaced"
 SOURCES = {
     "ge": ("GloriousEggroll/proton-ge-custom", re.compile(r"aarch64\.tar\.(gz|xz)$")),
     "cachyos": ("CachyOS/proton-cachyos", re.compile(r"arm64\.tar\.(gz|xz)$")),
@@ -172,6 +178,38 @@ def installed(tools):
     return out
 
 
+def out_of_time(_signal, _frame):
+    raise TimeoutError
+
+
+def hold(tools, seconds=BUSY_WAIT):
+    folder = os.open(tools, os.O_RDONLY)
+    try:
+        fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return folder
+    except BlockingIOError:
+        log("another install is still running")
+    before = signal.signal(signal.SIGALRM, out_of_time)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        fcntl.flock(folder, fcntl.LOCK_EX)
+        return folder
+    except TimeoutError:
+        os.close(folder)
+        return None
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, before)
+
+
+def put_back(tools, staging):
+    kept = os.path.join(staging, REPLACED)
+    for name in os.listdir(kept) if os.path.isdir(kept) else ():
+        if not os.path.exists(os.path.join(tools, name)):
+            os.rename(os.path.join(kept, name), os.path.join(tools, name))
+    shutil.rmtree(kept, ignore_errors=True)
+
+
 def main():
     argv = sys.argv[1:]
     if not argv:
@@ -191,6 +229,11 @@ def main():
         argv.pop(0)
         tag = argv.pop(0) if argv else None
 
+    if hold(tools) is None:
+        raise SystemExit(BUSY)
+    staging = os.path.join(tools, ".droiddeck-download")
+    put_back(tools, staging)
+
     local = None
     if what in SOURCES:
         tag, url, sums = release_asset(what, tag) if tag else pick_asset(what)
@@ -207,13 +250,13 @@ def main():
         raise SystemExit(
             "droiddeck-proton-extra: expected %s, a URL or a tarball path, got %r" % (", ".join(SOURCES), what))
 
+    unpacked = os.path.join(staging, "unpacked")
+    shutil.rmtree(unpacked, ignore_errors=True)
     free = shutil.disk_usage(tools).free
     if free < NEED_BYTES:
         raise SystemExit("droiddeck-proton-extra: needs about %d GB free, has %.1f GB" % (
             NEED_BYTES // (1024 ** 3), free / float(1024 ** 3)))
-
     shutil.rmtree(os.path.join(tools, ".bannerlator-download"), ignore_errors=True)
-    staging = os.path.join(tools, ".droiddeck-download")
     os.makedirs(staging, exist_ok=True)
     if local:
         tarball = local
@@ -222,16 +265,22 @@ def main():
         mirrored = download(url, tarball, mirrors=bool(sums))
         verify(tarball, sums, required=mirrored)
 
-    unpacked = os.path.join(staging, "unpacked")
-    shutil.rmtree(unpacked, ignore_errors=True)
     tree = extract(tarball, unpacked)
     name = os.path.basename(tree)
     final = os.path.join(tools, name)
+    replaced = os.path.join(staging, REPLACED, name)
     if os.path.exists(final):
-        shutil.rmtree(final, ignore_errors=True)
-    os.rename(tree, final)
+        os.makedirs(os.path.dirname(replaced), exist_ok=True)
+        os.rename(final, replaced)
+    try:
+        os.rename(tree, final)
+    except OSError:
+        if os.path.exists(replaced):
+            os.rename(replaced, final)
+        raise
     if local:
-        shutil.rmtree(os.path.join(staging, "unpacked"), ignore_errors=True)
+        shutil.rmtree(unpacked, ignore_errors=True)
+        shutil.rmtree(os.path.join(staging, REPLACED), ignore_errors=True)
     else:
         shutil.rmtree(staging, ignore_errors=True)
     log("installed %s" % name)

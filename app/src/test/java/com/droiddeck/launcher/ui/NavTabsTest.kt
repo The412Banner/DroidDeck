@@ -188,6 +188,18 @@ class NavTabsTest : NavTabsFixture() {
         assertEquals(3, railCount(s, "downloads"))
         assertEquals(0, railCount(s, "stores"))
     }
+
+    @Test fun aProtonUpdateMarksComponentsAndMoreUntilItIsInstalled() {
+        place("setup", TabPlace.BAR)
+        place("components", TabPlace.MORE)
+        assertTrue(railBadge(state(protonUpdates = true), "components"))
+        assertTrue(railBadge(state(protonUpdates = true), NavTabs.MORE))
+        assertFalse(railBadge(state(), "components"))
+        assertFalse(railBadge(state(), NavTabs.MORE))
+        place("components", TabPlace.BAR)
+        assertTrue(railBadge(state(protonUpdates = true), "components"))
+        assertFalse(railBadge(state(protonUpdates = true), NavTabs.MORE))
+    }
 }
 
 abstract class NavTabsFixture {
@@ -229,10 +241,10 @@ abstract class NavTabsFixture {
         steamGames = emptyList(), emulators = emptyList(), running = null, dualScreenDevice = true,
     )
 
-    protected fun state(downloads: Int = 0, setupReady: Boolean = true, snapshots: Boolean = true, navigate: String? = null) = FrontEndState(
+    protected fun state(downloads: Int = 0, setupReady: Boolean = true, snapshots: Boolean = true, navigate: String? = null, protonUpdates: Boolean = false) = FrontEndState(
         installed = "r9", ready = setupReady, available = null, busy = false, stage = "", percent = -1,
         desktopInstalled = true, offlineAccount = null, frameGenLabel = "", romsDir = null, logsEnabled = false,
         steamGames = emptyList(), emulators = emptyList(), running = null,
-        storeDownloadsActive = downloads, sessionSnapshots = snapshots, navigate = navigate,
+        storeDownloadsActive = downloads, sessionSnapshots = snapshots, navigate = navigate, protonUpdates = protonUpdates,
     )
 }

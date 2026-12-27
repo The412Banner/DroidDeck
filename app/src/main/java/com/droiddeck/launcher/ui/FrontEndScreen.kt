@@ -214,6 +214,7 @@ class FrontEndState(
     val storesView: String = SessionPrefs.DEFAULT_STORES_VIEW,
     val storeDownloadsActive: Int = 0,
     val updates: UpdatesState = UpdatesState(),
+    val protonUpdates: Boolean = false,
 )
 
 class FrontEndActions(

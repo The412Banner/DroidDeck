@@ -73,6 +73,7 @@ private val PAGE_TAB_LABELS = mapOf(
 internal fun PageTabs(
     selected: String, focus: Map<String, FocusRequester>, fill: Boolean, modifier: Modifier = Modifier,
     tabs: List<String> = PAGE_TABS, labels: Map<String, Int> = PAGE_TAB_LABELS, step: (String, Int) -> String = ::layerStep,
+    badged: Set<String> = emptySet(),
     onPick: (String) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -104,6 +105,7 @@ internal fun PageTabs(
                         fontWeight = if (on) FontWeight.Bold else FontWeight.SemiBold,
                         color = if (on) pal.signal else if (hot) colors.onBackground else colors.onSurfaceVariant,
                     )
+                    if (t in badged) Box(Modifier.align(Alignment.TopEnd).padding(top = 6.dp).size(8.dp).clip(CircleShape).background(AttentionAmber).testTag("tab-badge-$i"))
                 }
             }
         }

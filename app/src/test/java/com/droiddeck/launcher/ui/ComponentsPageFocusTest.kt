@@ -82,6 +82,26 @@ class ComponentsPageFocusTest {
         focused().assert(hasText(text, substring = true))
     }
 
+    @Test @Config(qualifiers = "w1280dp-h800dp-land")
+    fun theProtonTabIsMarkedWhileAnUpdateWaits() {
+        val rows = mutableStateOf(listOf(ProtonRow("droiddeck", "DroidDeck-Proton", "11-1", false, update = "11-2")))
+        compose.setContent {
+            DroidDeckTheme {
+                ComponentsPage(
+                    snapshot = snapshot, catalog = emptyList(), catalogAt = 0, protonId = "first", comp = COMP_OVERVIEW_TAB, checking = false, busy = null,
+                    downloads = emptyMap(), onProton = {}, onViewProton = {}, onComp = {}, onSwap = {}, onRestore = {}, onCancelQueued = {},
+                    onDeletePackage = {}, onDeleteOriginal = {}, onDownload = {}, onRefresh = {}, onImport = {}, onBack = {},
+                    requestInitialFocus = false, defaultProtonId = "first", protons = ProtonsState(rows = rows.value),
+                )
+            }
+        }
+        val marks = { (0..3).filter { compose.onAllNodes(androidx.compose.ui.test.hasTestTag("tab-badge-$it"), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() } }
+        assertEquals(listOf(2), marks())
+        rows.value = listOf(ProtonRow("droiddeck", "DroidDeck-Proton", "11-2", false))
+        compose.waitForIdle()
+        assertEquals(emptyList<Int>(), marks())
+    }
+
     @Test @Config(qualifiers = "w480dp-h900dp-port")
     fun aControllerReachesTheOpenedProtonsComponentsInPortraitAndOpensAnother() {
         val calls = Calls()

@@ -233,6 +233,7 @@ internal fun railBadge(s: FrontEndState, key: String, setupNeedsAttention: Boole
     "sync" -> com.droiddeck.launcher.sync.Syncthing.needsAttention
     "updates" -> s.updates.hasUpdate
     PORTS_TAB -> com.droiddeck.launcher.ports.PortsState.updates.isNotEmpty()
+    "components" -> s.protonUpdates
     NavTabs.MORE -> NavTabs.more(s).any { it != NavTabs.MORE && railBadge(s, it, setupNeedsAttention) }
     else -> false
 }

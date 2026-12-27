@@ -94,7 +94,7 @@ object Onboarding {
             if (hold == null) hold = RuntimeInstallService.holdForPackage(context, context.getString(R.string.onboarding_title))
             RuntimeInstallService.packageIdle(running.isEmpty() && retry.heldBack())
             val rows = rows(running, failed.value, facts.value)
-            RuntimeInstallService.packageProgress(running.values.firstOrNull()?.label ?: context.getString(R.string.onboarding_failed), overall(rows))
+            RuntimeInstallService.packageProgress(running.values.firstOrNull()?.label ?: context.getString(if (failed.value.isEmpty()) R.string.onboarding_title else R.string.onboarding_failed), overall(rows))
         } else if (hold != null && firstRun.value && worked && pending(rows(running, failed.value, facts.value))) {
             // The next step starts shortly, and Android would refuse a new foreground start from the background.
             if (!lettingGo) main.postDelayed(letGo, HAND_OVER_MS)
@@ -153,6 +153,13 @@ object Onboarding {
     fun cannotStart(step: Step) {
         worked = true
         fail(step, "")
+    }
+
+    fun postpone(step: Step) {
+        active.value = active.value - step
+        failed.value = failed.value - step
+        appContext?.takeIf { firstRun.value && worked }?.let { retry.failed(it, step) }
+        keepAlive()
     }
 
     fun fail(step: Step, message: String, again: Boolean = true) {

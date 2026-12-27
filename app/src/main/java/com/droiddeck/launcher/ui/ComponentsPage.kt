@@ -1100,13 +1100,14 @@ fun ComponentsPage(
         // The tab row needs about 720 dp beside the title; below that the Proton list also leaves its components too little room.
         val stacked = narrow || maxWidth < 720.dp
         stackedNow[0] = stacked
+        val badgedTabs = if (protons.rows.any { it.update != null }) setOf(PROTON_TAB) else emptySet()
         Column(
             Modifier.fillMaxSize().padding(horizontal = if (narrow) 16.dp else 22.dp).padding(top = if (narrow) 12.dp else 18.dp)
                 .bumpers(onPrevious = { pickTab(layerStep(tab, -1)) }, onNext = { pickTab(layerStep(tab, 1)) }),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                 Text(stringResource(R.string.comp_title), fontSize = if (narrow) 22.sp else 26.sp, fontWeight = FontWeight.Bold, color = colors.onBackground, maxLines = 1)
-                if (!stacked) PageTabs(tab, tabFocus, fill = false, modifier = Modifier.padding(start = 10.dp)) { pickTab(it) }
+                if (!stacked) PageTabs(tab, tabFocus, fill = false, modifier = Modifier.padding(start = 10.dp), badged = badgedTabs) { pickTab(it) }
                 Spacer(Modifier.weight(1f))
                 HopBackChip(onBack)
                 val refreshing = checking || gpu.checking
@@ -1114,7 +1115,7 @@ fun ComponentsPage(
                     onRefresh(); gpuActions.onRefresh()
                 }
             }
-            if (stacked) PageTabs(tab, tabFocus, fill = true, modifier = Modifier.fillMaxWidth().padding(top = 10.dp)) { pickTab(it) }
+            if (stacked) PageTabs(tab, tabFocus, fill = true, modifier = Modifier.fillMaxWidth().padding(top = 10.dp), badged = badgedTabs) { pickTab(it) }
             Spacer(Modifier.height(14.dp))
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 AnimatedContent(tab, transitionSpec = { fadeIn(Motion.tw(200)) togetherWith fadeOut(Motion.tw(120)) }, label = "compTab") { t ->

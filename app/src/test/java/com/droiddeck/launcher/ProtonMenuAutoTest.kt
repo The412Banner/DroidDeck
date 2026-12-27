@@ -327,6 +327,31 @@ class ProtonMenuAutoTest {
     }
 
     @Test
+    fun aScreenOpenedDuringARefreshListsWhatChangedMeanwhile() {
+        install("DroidDeck-Proton-11-11.1")
+        idle = false
+        val started = CountDownLatch(1)
+        val gate = CountDownLatch(1)
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        val closed = ProtonMenu(controller.get(), Handler(Looper.getMainLooper())) { idle }
+        closed.latestCheck = { false }
+        closed.experimentalRefresh = {
+            started.countDown()
+            gate.await(5, TimeUnit.SECONDS)
+            listOf(prerelease("found"))
+        }
+        closed.checkUpdates()
+        assertTrue(started.await(5, TimeUnit.SECONDS))
+        waitUntil { menu.protonRows.any { it.update != null } }
+        controller.pause().stop().destroy()
+        install("DroidDeck-Proton-11-12")
+        menu.checkUpdates()
+        gate.countDown()
+        waitUntil { menu.experimentalReleases.map { it.tag } == listOf("found") }
+        assertTrue(menu.protonRows.none { it.update != null })
+    }
+
+    @Test
     fun aFinishedRefreshIsPublishedBeforeTheNextOneStarts() {
         idle = false
         val finished = CountDownLatch(1)
@@ -455,6 +480,35 @@ class ProtonMenuAutoTest {
         waitUntil { menu.protonBusyId == null }
         assertEquals("checksum mismatch", menu.protonProblem)
         assertEquals("DroidDeck-Proton-11-12", activity.getSharedPreferences("proton-auto-updates", android.content.Context.MODE_PRIVATE).getString("droiddeck.tag", null))
+    }
+
+    @Test fun anAutomaticUpdateRefusedByAnotherInstallDoesNotStopAWaitingLaunch() {
+        install("DroidDeck-Proton-11-11.1")
+        menu.installer = { tool, _, _ ->
+            attempts.add(tool.id)
+            activity.getString(R.string.pextra_busy)
+        }
+        menu.ensureAutoUpdates()
+        waitUntil { menu.protonBusyId == null && attempts.isNotEmpty() }
+        assertNull(menu.protonProblem)
+        menu.ensureAutoUpdates()
+        assertEquals(listOf("droiddeck"), attempts.toList())
+        menu.installProton("droiddeck")
+        waitUntil { menu.protonBusyId == null && attempts.size == 2 }
+        assertEquals(activity.getString(R.string.pextra_busy), menu.protonProblem)
+    }
+
+    @Test fun anUpdateInstalledDuringASessionLeavesTheListWithoutARequest() {
+        install("DroidDeck-Proton-11-11.1")
+        idle = false
+        menu.latestCheck = { false }
+        menu.refreshProtons()
+        assertTrue(menu.protonRows.any { it.update != null })
+        install("DroidDeck-Proton-11-12")
+        menu.experimentalRefresh = { listOf(prerelease("checked")) }
+        menu.checkUpdates()
+        waitUntil { menu.protonRows.none { it.update != null } }
+        waitUntil { menu.experimentalReleases.map { it.tag } == listOf("checked") }
     }
 
     @Test fun aRecreatedLauncherCanStillCancelTheAutomaticUpdate() {
@@ -622,6 +676,71 @@ class ProtonMenuAutoTest {
         next.ensureAutoUpdates()
         assertNull(next.protonBusyId)
         assertEquals(listOf("droiddeck"), attempts)
+    }
+
+    private fun leaveUnfinished(times: Int) = activity.getSharedPreferences("proton-auto-updates", Activity.MODE_PRIVATE).edit()
+        .putString("droiddeck.tag", "DroidDeck-Proton-11-12").putLong("droiddeck.at", System.currentTimeMillis())
+        .putInt("droiddeck.unfinished", times).commit()
+
+    @Test fun anUpdateCutShortByAnAppRestartStartsAgainAtOnce() {
+        val older = install("DroidDeck-Proton-11-11.1")
+        leaveUnfinished(1)
+        menu.ensureAutoUpdates()
+        waitUntil { menu.protonBusyId == null && !older.exists() }
+        assertFalse(activity.getSharedPreferences("proton-auto-updates", Activity.MODE_PRIVATE).contains("droiddeck.unfinished"))
+    }
+
+    @Test fun aRefusedStartIsNotCountedAsAnUnfinishedUpdate() {
+        install("DroidDeck-Proton-11-11.1")
+        var accepted = 0
+        ReflectionHelpers.setStaticField(ProtonExtras::class.java, "installInProgress", true)
+        try {
+            menu.installProton("droiddeck", automatic = true) { accepted++ }
+            menu.ensureAutoUpdates()
+        } finally {
+            ReflectionHelpers.setStaticField(ProtonExtras::class.java, "installInProgress", false)
+        }
+        assertEquals(0, accepted)
+        assertFalse(activity.getSharedPreferences("proton-auto-updates", Activity.MODE_PRIVATE).contains("droiddeck.unfinished"))
+    }
+
+    @Test fun aFirstInstallRefusedByAnotherOneWaitsInSetupInsteadOfFailing() {
+        Onboarding.recheck(activity)
+        Onboarding.fail(Onboarding.Step.PROTON, "earlier")
+        menu.installer = { _, _, _ -> activity.getString(R.string.pextra_busy) }
+        menu.installProton("droiddeck", automatic = true)
+        waitUntil { menu.protonBusyId == null }
+        assertFalse(Onboarding.Step.PROTON in Onboarding.failed.value)
+        val row = Onboarding.rows(Onboarding.active.value, Onboarding.failed.value, Onboarding.facts.value).first { it.step == Onboarding.Step.PROTON }
+        assertEquals(Onboarding.State.WAITING, row.state)
+        menu.installer = { _, _, _ -> "checksum mismatch" }
+        menu.installProton("droiddeck", automatic = true)
+        waitUntil { menu.protonBusyId == null }
+        assertEquals("checksum mismatch", Onboarding.failed.value[Onboarding.Step.PROTON])
+    }
+
+    @Test fun anUpdateThatKeepsBeingCutShortWaitsBeforeTheNextTry() {
+        install("DroidDeck-Proton-11-11.1")
+        menu.installer = { tool, _, _ -> attempts.add(tool.id); "failed" }
+        leaveUnfinished(3)
+        menu.ensureAutoUpdates()
+        assertNull(menu.protonBusyId)
+        assertTrue(attempts.isEmpty())
+        menu.ensureAutoUpdates(System.currentTimeMillis() + 16 * 60 * 1000)
+        waitUntil { menu.protonBusyId == null }
+        assertEquals(listOf("droiddeck"), attempts)
+    }
+
+    @Test fun aKnownUpdateIsListedWithoutAskingAgainAndGoesOnceInstalled() {
+        install("DroidDeck-Proton-11-11.1")
+        idle = false
+        menu.protonRows = emptyList()
+        menu.latestCheck = { false }
+        menu.checkUpdates()
+        waitUntil { menu.protonRows.any { it.id == "droiddeck" && it.update == "DroidDeck-Proton-11-12" } }
+        idle = true
+        menu.ensureAutoUpdates()
+        waitUntil { menu.protonBusyId == null && menu.protonRows.none { it.update != null } }
     }
 
     @Test fun automaticUpdatesWaitForEveryNonEndedSessionPhaseEvenWhenRunningIsFalse() {
