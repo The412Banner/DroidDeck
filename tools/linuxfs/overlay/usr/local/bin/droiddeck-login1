@@ -41,6 +41,9 @@ STEAM_WAKE_WAIT = 1.25
 STEAM_WAKE_RETRY_DELAYS = (0, 0.2, 0.5)
 AGENT = Path(__file__).resolve().with_name("droiddeck-agent")
 ASLEEP_WAIT = 6
+ASLEEP_RETRY_DELAYS = (0, 1, 3)
+PAGES_HELD = Path("/tmp/.dd-zram.asleep")
+PAGES_HELD_POLL = 0.5
 INHIBIT_WAIT = 12
 RELEASE_RETRIES = 8
 INTROSPECTION = """
@@ -78,6 +81,11 @@ class LoginManager:
         self.native_signaled = False
         self.native_order = None
         self.native_wake_work = None
+        self.asking_steam = False
+        self.answer_missed = False
+        self.asked_client = None
+        self.asked_sleeps = 0
+        self.sleeps = 0
         self.waiting = set()
         self.timeout = None
         self.preparation = None
@@ -98,6 +106,7 @@ class LoginManager:
         return None
 
     def notify(self, sleeping):
+        self.sleeps += sleeping
         self.bus.emit_signal(None, ROOT, INTERFACE, "PrepareForSleep", GLib.Variant("(b)", (sleeping,)))
         self.bus.emit_signal(None, ROOT, "org.freedesktop.DBus.Properties", "PropertiesChanged",
                              GLib.Variant("(sa{sv}as)", (INTERFACE, {
@@ -301,10 +310,31 @@ class LoginManager:
             self.resume(force=True)
             if not idle:
                 return
-        threading.Thread(target=lambda: GLib.idle_add(self.replay_unless_awake, steam_asleep()), daemon=True).start()
+        self.ask_steam(steam_client())
 
-    def replay_unless_awake(self, asleep):
-        if asleep is False and self.pending is None:
+    def ask_steam(self, client):
+        self.asked_client = client
+        self.asked_sleeps = self.sleeps
+        if self.asking_steam:
+            return
+        self.asking_steam = True
+        sleeps = self.sleeps
+        threading.Thread(target=lambda: GLib.idle_add(self.replay_unless_awake, steam_asleep(), sleeps, client),
+                         daemon=True).start()
+
+    def replay_unless_awake(self, asleep, sleeps, client):
+        self.asking_steam = False
+        if client != steam_client():
+            print("== login1: Steam restarted; no sleep/wake replay", flush=True)
+        if client != steam_client() or sleeps != self.sleeps:
+            if (self.asked_client, self.asked_sleeps) != (client, sleeps) and self.asked_sleeps == self.sleeps:
+                self.ask_steam(self.asked_client)
+            return False
+        if self.pending is not None:
+            self.answer_missed = True
+            print("== login1: Steam answered during a pause", flush=True)
+            return False
+        if asleep is False:
             print("== login1: Steam is awake; no sleep/wake replay", flush=True)
             return False
         self.resume(force=True)
@@ -332,8 +362,12 @@ class LoginManager:
         if self.timeout is not None:
             GLib.source_remove(self.timeout)
             self.timeout = None
+        missed = self.answer_missed
+        self.answer_missed = False
         if not idle and (native is None or signaled):
             self.notify(False)
+        elif missed:
+            self.ask_steam(self.asked_client)
         if native in ("pending", "uncertain", "coalesced") or native == "prepared" and not signaled:
             phase = "uncertain" if signaled else "unsignaled"
             self.deliver_native_wake(token, phase, order)
@@ -378,8 +412,37 @@ def agent(*args, timeout=ASLEEP_WAIT):
     return done.returncode, done.stdout
 
 
+def steam_client():
+    home = os.environ.get("HOME") or "/root"
+    if os.environ.get("DD_STEAM_CLIENT_ARCH") == "x86_64":
+        home = os.environ.get("DD_X64_HOME") or home + "/.droiddeck-x64"
+    try:
+        client = int(Path(home, ".steam/steam.pid").read_text())
+    except (OSError, ValueError):
+        return None
+    return client if Path("/proc", str(client)).exists() else None
+
+
+def pages_held():
+    try:
+        holders = PAGES_HELD.read_text().split()
+    except OSError:
+        return False
+    return not holders or any(Path("/proc", holder).exists() for holder in holders)
+
+
 def steam_asleep():
-    return {0: True, 5: False}.get(agent("--steam-asleep")[0])
+    for delay in ASLEEP_RETRY_DELAYS:
+        time.sleep(delay)
+        held = True
+        while held:
+            while pages_held():
+                time.sleep(PAGES_HELD_POLL)
+            asleep = {0: True, 5: False}.get(agent("--steam-asleep")[0])
+            if asleep is not None:
+                return asleep
+            held = pages_held()
+    return None
 
 
 def steam_idle_inhibit(inhibit):

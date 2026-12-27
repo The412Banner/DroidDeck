@@ -39,13 +39,14 @@ class SleepHandshakeTest(unittest.TestCase):
             NAME, IFACE, "PrepareForSleep", ROOT, None, Gio.DBusSignalFlags.NONE,
             lambda bus, sender, path, interface, name, body: self.signals.append(body.unpack()[0]))
         env = dict(os.environ, DD_LAUNCH_DIR=str(self.dir),
-                   DBUS_SYSTEM_BUS_ADDRESS=os.environ["DBUS_SESSION_BUS_ADDRESS"])
+                   DBUS_SYSTEM_BUS_ADDRESS=os.environ["DBUS_SESSION_BUS_ADDRESS"], HOME=str(self.dir))
+        env.pop("DD_STEAM_CLIENT_ARCH", None)
         script = SCRIPT
         if self.AGENT_EXIT is not None:
             bin_dir = self.dir / "bin"
             bin_dir.mkdir()
             script = bin_dir / SCRIPT.name
-            script.write_text(SCRIPT.read_text())
+            script.write_text(SCRIPT.read_text().replace('"/tmp/.dd-zram.asleep"', repr(str(self.dir / "pages-held"))))
             agent = bin_dir / "droiddeck-agent"
             agent.write_text("#!/bin/sh\necho \"$@\" >> \"%s\"\nexit %d\n" % (self.dir / "agent-calls", self.AGENT_EXIT))
             agent.chmod(0o755)
@@ -53,7 +54,8 @@ class SleepHandshakeTest(unittest.TestCase):
         self.wait_for(lambda: (self.dir / "steam-sleep-ready").exists())
 
     def launch(self, script, env):
-        return subprocess.Popen(["/usr/bin/python3", str(script), *self.ARGS], env=env, stdout=subprocess.DEVNULL)
+        with open(self.dir / "log", "w") as log:
+            return subprocess.Popen(["/usr/bin/python3", str(script), *self.ARGS], env=env, stdout=log)
 
     def tearDown(self):
         os.kill(self.process.pid, signal.SIGCONT)
@@ -243,9 +245,19 @@ class FakeAgentCase(unittest.TestCase):
     wait_for = SleepHandshakeTest.wait_for
     call = SleepHandshakeTest.call
     suspend = SleepHandshakeTest.suspend
+    preparing = SleepHandshakeTest.preparing
     state = SleepHandshakeTest.state
     request_wake = SleepHandshakeTest.request_wake
     request_native = SleepHandshakeTest.request_native
+
+    def settle(self, seconds):
+        deadline = time.monotonic() + seconds
+        self.wait_for(lambda: time.monotonic() >= deadline, seconds + 8)
+        while GLib.MainContext.default().iteration(False):
+            pass
+
+    def logged(self, text):
+        return text in (self.dir / "log").read_text()
 
     def asked(self):
         path = self.dir / "agent-calls"
@@ -259,12 +271,217 @@ class AwakeSteamTest(FakeAgentCase):
     def test_resuming_an_awake_steam_sends_no_sleep_wake_pair(self):
         self.request_wake()
         self.wait_for(lambda: self.asked())
-        deadline = time.monotonic() + 1.5
-        while time.monotonic() < deadline:
-            self.wait_for(lambda: True)
-            time.sleep(0.05)
+        self.settle(1.5)
         self.assertEqual([], self.signals)
         self.assertEqual(["--steam-asleep"], self.asked())
+
+    def test_resumes_while_steams_pages_are_held_wait_for_one_answer(self):
+        held = self.dir / "pages-held"
+        held.touch()
+        for _ in range(6):
+            self.request_wake()
+            self.wait_for(lambda: not (self.dir / "steam-wake").exists())
+        self.settle(1.5)
+        self.assertEqual([], self.asked())
+        self.assertEqual([], self.signals)
+        held.unlink()
+        self.wait_for(lambda: self.asked())
+        self.settle(1)
+        self.assertEqual([], self.signals)
+        self.assertEqual(["--steam-asleep"], self.asked())
+        self.request_wake()
+        self.wait_for(lambda: len(self.asked()) == 2)
+
+    def test_a_late_answer_leaves_a_new_sleep_alone(self):
+        held = self.dir / "pages-held"
+        held.touch()
+        self.request_wake()
+        self.wait_for(lambda: not (self.dir / "steam-wake").exists())
+        token = self.suspend()
+        self.state(token, "paused")
+        held.unlink()
+        self.wait_for(lambda: "--steam-asleep" in self.asked())
+        self.settle(1)
+        self.assertEqual([True], self.signals)
+        self.assertTrue(self.preparing())
+        self.state(token, "awake")
+        self.wait_for(lambda: self.signals == [True, False])
+
+    def test_an_answer_from_before_a_finished_sleep_is_dropped(self):
+        (self.dir / "bin/droiddeck-agent").write_text(
+            "#!/bin/sh\necho \"$@\" >> \"%s\"\n[ \"$1\" = --steam-asleep ] || exit 0\n"
+            "while [ ! -e \"%s\" ]; do sleep 0.05; done\nexit 0\n" % (self.dir / "agent-calls", self.dir / "answer"))
+        self.request_wake()
+        self.wait_for(lambda: "--steam-asleep" in self.asked())
+        token = self.suspend()
+        self.state(token, "paused")
+        self.state(token, "awake")
+        self.wait_for(lambda: self.signals == [True, False])
+        (self.dir / "answer").touch()
+        self.settle(1)
+        self.assertEqual([True, False], self.signals)
+
+    def test_an_answer_that_comes_after_an_idle_pause_still_wakes_steam(self):
+        (self.dir / "bin/droiddeck-agent").write_text(
+            "#!/bin/sh\n[ \"$1\" = --steam-asleep ] || exit 0\necho \"$@\" >> \"%s\"\n"
+            "while [ ! -e \"%s\" ]; do sleep 0.05; done\nexit 0\n" % (self.dir / "agent-calls", self.dir / "answer"))
+        self.request_wake()
+        self.wait_for(lambda: self.asked() == ["--steam-asleep"])
+        idle = self.request_native("3" * 32, idle=True)
+        ready = self.dir / "steam-native-ready"
+        self.wait_for(lambda: ready.exists() and ready.read_text().strip() == idle)
+        self.request_wake()
+        self.settle(1)
+        self.assertEqual([], self.signals)
+        (self.dir / "answer").touch()
+        self.wait_for(lambda: self.signals == [True, False])
+
+    def cancelled_native_sleep(self, answer_first):
+        (self.dir / "bin/droiddeck-agent").write_text(
+            "#!/bin/sh\ncase \"$1\" in\n"
+            "--steam-asleep) echo \"$@\" >> \"%s\"; while [ ! -e \"%s\" ]; do sleep 0.05; done;;\n"
+            "--steam-prepare-native-suspend) echo preparing > \"%s\"; while [ ! -e \"%s\" ]; do sleep 0.05; done; echo prepared;;\n"
+            "--steam-wake-native-suspend) echo miss;;\nesac\nexit 0\n"
+            % (self.dir / "agent-calls", self.dir / "answer", self.dir / "preparing", self.dir / "prepare"))
+        self.request_wake()
+        self.wait_for(lambda: self.asked() == ["--steam-asleep"])
+        token = self.request_native()
+        self.wait_for(lambda: (self.dir / "preparing").exists())
+        if answer_first:
+            (self.dir / "answer").touch()
+            self.wait_for(lambda: self.logged("answered during a pause"))
+        self.assertEqual([], self.signals)
+        self.state(token, "awake")
+        self.wait_for(lambda: not self.preparing())
+        if not answer_first:
+            self.settle(1)
+            self.assertEqual([], self.signals)
+            (self.dir / "answer").touch()
+        self.wait_for(lambda: self.signals == [True, False])
+        (self.dir / "prepare").touch()
+        self.settle(1)
+        self.assertEqual([True, False], self.signals)
+
+    def test_an_answer_during_a_cancelled_native_sleep_is_asked_again(self):
+        self.cancelled_native_sleep(answer_first=True)
+        self.assertEqual(["--steam-asleep"] * 2, self.asked())
+
+    def test_an_answer_after_a_cancelled_native_sleep_wakes_steam(self):
+        self.cancelled_native_sleep(answer_first=False)
+        self.assertEqual(["--steam-asleep"], self.asked())
+
+    def steam_started(self):
+        client = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(client.wait)
+        self.addCleanup(client.kill)
+        (self.dir / ".steam").mkdir(exist_ok=True)
+        (self.dir / ".steam/steam.pid").write_text("%d\n" % client.pid)
+        return client
+
+    def slow_answer(self):
+        (self.dir / "bin/droiddeck-agent").write_text(
+            "#!/bin/sh\n[ \"$1\" = --steam-asleep ] || exit 0\n"
+            "echo \"$@\" >> \"%s\"\nwhile [ ! -e \"%s\" ]; do sleep 0.05; done\n"
+            % (self.dir / "agent-calls", self.dir / "answer"))
+
+    def test_a_return_to_a_steam_that_restarted_leaves_the_new_one_alone(self):
+        self.slow_answer()
+        self.steam_started()
+        self.request_wake()
+        self.wait_for(lambda: self.asked() == ["--steam-asleep"])
+        self.steam_started()
+        (self.dir / "answer").touch()
+        self.wait_for(lambda: self.logged("Steam restarted"))
+        self.settle(1)
+        self.assertEqual([], self.signals)
+        self.assertEqual(["--steam-asleep"], self.asked())
+
+    def test_a_return_to_the_new_steam_is_kept_while_the_old_one_is_asked(self):
+        self.slow_answer()
+        self.steam_started()
+        self.request_wake()
+        self.wait_for(lambda: self.asked() == ["--steam-asleep"])
+        self.steam_started()
+        self.request_wake()
+        self.wait_for(lambda: not (self.dir / "steam-wake").exists())
+        self.settle(0.3)
+        self.assertEqual(["--steam-asleep"], self.asked())
+        (self.dir / "answer").touch()
+        self.wait_for(lambda: self.signals == [True, False])
+        self.settle(1)
+        self.assertEqual([True, False], self.signals)
+        self.assertEqual(["--steam-asleep"] * 2, self.asked())
+
+    def sleep_and_wake(self):
+        token = self.suspend()
+        self.state(token, "paused")
+        self.state(token, "awake")
+        self.wait_for(lambda: self.signals == [True, False])
+
+    def test_a_kept_return_that_a_whole_sleep_followed_is_dropped(self):
+        self.slow_answer()
+        self.steam_started()
+        self.request_wake()
+        self.wait_for(lambda: self.asked() == ["--steam-asleep"])
+        self.steam_started()
+        self.request_wake()
+        self.wait_for(lambda: not (self.dir / "steam-wake").exists())
+        self.sleep_and_wake()
+        (self.dir / "answer").touch()
+        self.wait_for(lambda: self.logged("Steam restarted"))
+        self.settle(1)
+        self.assertEqual([True, False], self.signals)
+        self.assertEqual(1, self.asked().count("--steam-asleep"))
+
+    def test_a_return_after_a_whole_sleep_is_kept_while_the_older_one_is_asked(self):
+        self.slow_answer()
+        self.request_wake()
+        self.wait_for(lambda: self.asked() == ["--steam-asleep"])
+        self.sleep_and_wake()
+        self.request_wake()
+        self.wait_for(lambda: not (self.dir / "steam-wake").exists())
+        self.settle(0.3)
+        (self.dir / "answer").touch()
+        self.wait_for(lambda: self.signals == [True, False] * 2)
+        self.assertEqual(2, self.asked().count("--steam-asleep"))
+
+    def test_pages_held_while_the_last_question_is_open_send_nothing(self):
+        held = self.dir / "pages-held"
+        calls = self.dir / "agent-calls"
+        (self.dir / "bin/droiddeck-agent").write_text(
+            "#!/bin/sh\n[ \"$1\" = --steam-asleep ] || exit 0\necho \"$@\" >> \"%s\"\n"
+            "[ $(wc -l < \"%s\") -eq 3 ] && echo %d > \"%s\"\n[ $(wc -l < \"%s\") -gt 3 ] && exit 5\nexit 1\n"
+            % (calls, calls, os.getpid(), held, calls))
+        self.request_wake()
+        self.wait_for(lambda: len(self.asked()) == 3, 12)
+        self.settle(1.5)
+        self.assertEqual([], self.signals)
+        held.unlink()
+        self.wait_for(lambda: self.logged("Steam is awake"))
+        self.assertEqual([], self.signals)
+        self.assertEqual(4, len(self.asked()))
+
+    def test_pages_held_by_processes_that_are_gone_do_not_hold_the_question(self):
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        (self.dir / "pages-held").write_text("%d\n" % gone.pid)
+        self.request_wake()
+        self.wait_for(lambda: self.asked())
+
+    def test_pages_held_by_a_running_process_hold_the_question(self):
+        (self.dir / "pages-held").write_text("999999999 %d\n" % os.getpid())
+        self.request_wake()
+        self.settle(1.5)
+        self.assertEqual([], self.asked())
+
+    def test_an_unanswered_question_is_asked_again(self):
+        (self.dir / "bin/droiddeck-agent").write_text(
+            "#!/bin/sh\necho \"$@\" >> \"%s\"\n[ $(wc -l < \"%s\") -gt 1 ] && exit 5\nexit 1\n"
+            % (self.dir / "agent-calls", self.dir / "agent-calls"))
+        self.request_wake()
+        self.wait_for(lambda: len(self.asked()) == 2)
+        self.settle(1)
+        self.assertEqual([], self.signals)
 
     def test_a_pending_sleep_still_wakes_without_asking_steam(self):
         token = self.suspend()
@@ -329,6 +546,20 @@ class AsleepSteamTest(FakeAgentCase):
         self.wait_for(lambda: self.asked()[-1:] == ["off"])
         self.assertEqual(["--steam-idle-inhibit", "on", "--steam-idle-suspend-seconds",
                           "--steam-idle-inhibit", "off"], self.asked())
+
+
+@unittest.skipUnless(Gio and os.environ.get("DBUS_SESSION_BUS_ADDRESS"), "requires dbus-run-session and PyGObject")
+class SilentSteamTest(FakeAgentCase):
+    AGENT_EXIT = 1
+
+    def test_several_resumes_send_one_pair(self):
+        for _ in range(4):
+            self.request_wake()
+            self.wait_for(lambda: not (self.dir / "steam-wake").exists())
+        self.wait_for(lambda: self.signals == [True, False])
+        self.settle(1.5)
+        self.assertEqual([True, False], self.signals)
+        self.assertEqual(["--steam-asleep"] * 3, self.asked())
 
 
 @unittest.skipUnless(Gio and os.environ.get("DBUS_SESSION_BUS_ADDRESS"), "requires dbus-run-session and PyGObject")
