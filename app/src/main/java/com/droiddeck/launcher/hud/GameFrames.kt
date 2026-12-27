@@ -204,6 +204,7 @@ internal class GameFrameFeed(
     private val file: File,
     val stats: FrameStats = FrameStats(),
     private val clockControl: File? = null,
+    private val loadShift: File? = null,
 ) {
     private var handle = 0L
     private var nextOpenNs = 0L
@@ -279,11 +280,14 @@ internal class GameFrameFeed(
         val control = clockControl ?: return 0L
         if (clockShiftReadNs != Long.MIN_VALUE && nowNs - clockShiftReadNs < maxAgeNs) return clockShiftNs
         clockShiftReadNs = nowNs
-        clockShiftNs = runCatching {
-            RandomAccessFile(control, "r").use { if (it.length() < Long.SIZE_BYTES) 0L else java.lang.Long.reverseBytes(it.readLong()) }
-        }.getOrDefault(0L).coerceAtLeast(0L)
+        // A pause holds the guest's clock back by the first file. A loaded session's clock is ahead of ours by the second, mostly less than 0.
+        clockShiftNs = readNanos(control).coerceAtLeast(0L) - (loadShift?.let(::readNanos) ?: 0L)
         return clockShiftNs
     }
+
+    private fun readNanos(file: File): Long = runCatching {
+        RandomAccessFile(file, "r").use { if (it.length() < Long.SIZE_BYTES) 0L else java.lang.Long.reverseBytes(it.readLong()) }
+    }.getOrDefault(0L)
 
     fun onCompositorFrame(nowNs: Long) {
         if (fromGamescope) {
@@ -327,8 +331,11 @@ internal class GameFrameFeed(
         private const val SHIFT_NS = 1_000_000_000L
         private const val SHIFT_RECHECK_NS = 100_000_000L
         private const val CLOCK_CONTROL_PATH = "tmp/.dd-clock"
+        private const val LOAD_SHIFT_PATH = "tmp/.dd-clock-shift"
 
-        fun forRoot(root: File) = GameFrameFeed(File(root, HudFrames.PATH), clockControl = File(root, CLOCK_CONTROL_PATH))
+        fun forRoot(root: File) = GameFrameFeed(
+            File(root, HudFrames.PATH), clockControl = File(root, CLOCK_CONTROL_PATH), loadShift = File(root, LOAD_SHIFT_PATH),
+        )
 
         fun engineLabel(name: String): String = when (name) {
             "DXVK" -> "DXVK"

@@ -97,6 +97,23 @@ class FrameStatsTest {
         }
     }
 
+    @Test fun aLoadedSessionsFramesAreAsNewAsTheyAre() {
+        fun file(vararg values: Long) = java.io.File.createTempFile("dd-clock", null).apply {
+            val bytes = java.nio.ByteBuffer.allocate(8 * values.size).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            values.forEach(bytes::putLong)
+            writeBytes(bytes.array())
+        }
+        val paused = file(5_000_000_000L)
+        val loaded = file(-19_257_280_670L, -30_000_000_000L)
+        try {
+            val feed = GameFrameFeed(java.io.File("/nonexistent/droiddeck-hud/frames"), clockControl = paused, loadShift = loaded)
+            assertEquals(24_257_280_670L, feed.guestClockShift(1_000_000_000L, 1_000_000_000L))
+        } finally {
+            paused.delete()
+            loaded.delete()
+        }
+    }
+
     @Test fun compositorFramesDoNotCountAsLiveGamescopeFrames() {
         val feed = GameFrameFeed(java.io.File("/nonexistent/droiddeck-hud/frames"))
         var now = 1_000_000_000L
