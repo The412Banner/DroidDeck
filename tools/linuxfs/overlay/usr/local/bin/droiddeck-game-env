@@ -1100,14 +1100,18 @@ def win_components(compat, app_id, proton=None, env=None, program=None):
         return ""
     lock = None
     try:
-        module = runpy.run_path(str(Path(__file__).resolve().parent / "droiddeck-wincomponents"))
+        module = runpy.run_path(str(Path(__file__).resolve().parent / "droiddeck-wincomponents"), init_globals={"PE": PE})
         waited = module["wait_for_pending"](app_id)
         lock = prefix_lock(compat)
         if not registry_settled(Path(compat) / "pfx"):
             raise OSError("registry waits for a repair")
         note_components(compat, False)
+        started = store_game_exe(program) if program else None
+        restored = restore_compatible_system_dlls(compat, proton, env, started) if proton else []
+        if restored:
+            print("droiddeck-game-env: restored system DLLs before the components: %s" % ", ".join(restored), file=sys.stderr)
         names, notes = module["apply"](compat.rstrip("/"), app_id, wait=lambda *_: waited, proton=proton, env=env or os.environ,
-                                         program=store_game_exe(program) if program else None)
+                                         program=started)
         for note in notes:
             print("droiddeck-game-env: " + note, file=sys.stderr)
         overrides = module["overrides_value"](names)
@@ -2628,11 +2632,11 @@ CONTROLLER_WINE_COPIES = "dd-directcontroller-wine-"
 D7VK_WINE_DDRAW = "syswow64/ddraw_.dll"
 
 
-FOREIGN_SUFFIX = ".foreign-arch"
 WINE_SD = "user.wine.sd"
 SHARED_DATA = "pfx/drive_c/ProgramData"
 MACHINE_ID = "/etc/machine-id"
 PE = runpy.run_path(str(Path(__file__).resolve().parent / "droiddeck-wine-pe"))
+FOREIGN_SUFFIX = PE["FOREIGN_SUFFIX"]
 pe_machine = PE["pe_machine"]
 SEEN_MACHINES = ".droiddeck-dll-machines.json"
 FEX_LOADERS = ("libarm64ecfex.dll", "libwow64fex.dll")
@@ -2722,8 +2726,9 @@ def newest_foreign_backup(backups):
     return backups[-1][1] if backups else None
 
 
-def restore_compatible_system_dlls(prefix, proton, env=None):
+def restore_compatible_system_dlls(prefix, proton, env=None, program=None):
     restored = []
+    game = PE["game_root"](env, program)
     for folder, name, path, source, machines, builtins, backups in prefix_system_dlls(prefix, proton, env, backups_only=True):
         if not path.is_symlink() or not path.is_file():
             continue
@@ -2736,7 +2741,7 @@ def restore_compatible_system_dlls(prefix, proton, env=None):
         if backup is None or backup.is_symlink() or not backup.is_file():
             continue
         machine = pe_machine(backup)
-        if machine is None or not PE["machine_compatible"](backup, machines, machine, builtins, name):
+        if machine is None or not PE["machine_compatible"](backup, machines, machine, builtins, name, game):
             continue
         try:
             os.replace(backup, path)
@@ -2768,8 +2773,9 @@ def zeroed_fex_copy(path, source, machines):
     return all(not chunk.strip(b"\0") for chunk in iter(lambda: binary.read(1 << 16), b""))
 
 
-def repair_foreign_system_dlls(prefix, proton, env=None):
+def repair_foreign_system_dlls(prefix, proton, env=None, program=None):
     repaired = []
+    game = PE["game_root"](env, program)
     seen = SeenMachines(prefix)
     for folder, name, path, source, machines, builtins, backups in prefix_system_dlls(prefix, proton, env):
         if path.is_symlink():
@@ -2788,7 +2794,7 @@ def repair_foreign_system_dlls(prefix, proton, env=None):
               except OSError as error:
                 print(f"droiddeck-game-env: could not repair {folder}/{name}: {error}", file=sys.stderr)
               continue
-            if PE["machine_compatible"](path, machines, machine, builtins):
+            if PE["machine_compatible"](path, machines, machine, builtins, game=game):
                 continue
             reason = "machine 0x%x" % machine
         else:
@@ -3360,13 +3366,13 @@ def guard_registry(prefix_path, proton, env, keep=False):
     return registry_settled(pfx)
 
 
-def heal_prefix(prefix_path, proton, env):
+def heal_prefix(prefix_path, proton, env, program=None):
     lock = prefix_lock(prefix_path)
     steam_reg_fixed = 0
     try:
         try:
-            restored = restore_compatible_system_dlls(prefix_path, proton, env)
-            fixed = repair_foreign_system_dlls(prefix_path, proton, env)
+            restored = restore_compatible_system_dlls(prefix_path, proton, env, program)
+            fixed = repair_foreign_system_dlls(prefix_path, proton, env, program)
             steam_reg_fixed = heal_steam_registry(prefix_path, env)
         except OSError as error:
             restored = fixed = []
@@ -4015,19 +4021,20 @@ def main():
         if not launch_config_valid:
             print("droiddeck-game-env: invalid configuration; using inherited environment", file=sys.stderr)
     prefixes = {path for path in (prefix_path, (effective_env.get("STEAM_COMPAT_DATA_PATH") or "").rstrip("/")) if path}
+    launched = command[2] if len(command) > 2 else None
     for _ in range(2):
         settled = all([guard_registry(path, command[0], effective_env) for path in sorted(prefixes)])
         if not settled:
             components = None
         elif waiting:
-            components = win_components(prefix_path, app_id, command[0], effective_env, command[2] if len(command) > 2 else None)
+            components = win_components(prefix_path, app_id, command[0], effective_env, launched)
         if not any((Path(path) / "pfx" / HIVE_REPAIR).exists() for path in prefixes):
             break
     if not settled:
         print("droiddeck-game-env: Windows components skipped, the registry still waits for a repair", file=sys.stderr)
     prepared = components is not None
     if prefix_path and command:
-        heal_prefix(prefix_path, command[0], effective_env)
+        heal_prefix(prefix_path, command[0], effective_env, store_game_exe(launched) if launched else None)
     scripts = mark_install_scripts(command, game_locale(effective_env, configured, session_env) if configured else effective_env)
     for path in sorted(prefixes) if prepared else ():
         guard_registry(path, command[0], effective_env, keep=True)

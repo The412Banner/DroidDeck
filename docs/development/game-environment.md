@@ -139,6 +139,12 @@ prefix. The restore pass checks file metadata only for DLLs with a matching
 `.foreign-arch` or numbered backup. The separate repair pass still checks for
 incompatible DLLs, including those without a backup.
 
+In an ARM64 prefix, the repair also replaces a plain x64 DLL that the game's own ARM programs
+cannot use with Proton's. It looks for ARM64 and ARM64EC programs beside and below the launched
+one: every DLL an ARM64 program or its libraries import counts, and for ARM64EC only the Visual
+C++ runtime. Without such a program the x64 copies stay, and a replaced copy comes back on the
+next launch that can use it.
+
 Before each launch, DroidDeck also keeps a compressed copy of the prefix's
 registry files in `pfx/.droiddeck-registry.zip`, together with the records of what
 was installed into them, and flushes it to storage. Wine replaces the registry

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import runpy
@@ -7,6 +8,8 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
+
+from tools.tests.test_game_environment import arm64ec_program_image, program_image
 
 BIN = Path(__file__).resolve().parents[1] / "linuxfs/overlay/usr/local/bin"
 MODULE = runpy.run_path(str(BIN / "droiddeck-wincomponents"))
@@ -192,6 +195,177 @@ class WinComponentsTest(unittest.TestCase):
         self.assertEqual(placed, ["msvcp140"])
         self.assertEqual(MODULE["pe_machine"](self.pfx / "system32/msvcp140.dll"), 0x8664)
         self.assertEqual(MODULE["pe_machine"](self.pfx / "system32/vcruntime140.dll"), 0x8664)
+
+    def test_x64_runtime_an_arm64ec_game_imports_is_not_placed(self):
+        proton = self.proton()
+        game = Path(self.tmp.name) / "common/Game/Game/Binaries/Win64"
+        game.mkdir(parents=True)
+        (game / "Game-Win64-Shippingarm64ec.exe").write_bytes(arm64ec_program_image(["MSVCP140.dll", "VCRUNTIME140.dll"]))
+        names = ["concrt140", "msvcp140", "vcruntime140"]
+        self.component("vc", names, {"system32/%s.dll" % name: self.pe_image(0x8664) for name in names})
+        self.pick("vc")
+        env = {"STEAM_COMPAT_INSTALL_PATH": str(game.parents[2])}
+        for _ in range(2):
+            placed, _ = self.apply(proton, env)
+            self.assertEqual(placed, ["concrt140"])
+            self.assertEqual(MODULE["pe_machine"](self.pfx / "system32/concrt140.dll"), 0x8664)
+            self.assertFalse((self.pfx / "system32/msvcp140.dll").exists())
+            self.assertFalse((self.pfx / "system32/vcruntime140.dll").exists())
+
+    def arm64_game(self, imports):
+        game = Path(self.tmp.name) / "common/Game/BinArm64"
+        game.mkdir(parents=True)
+        (game / "Game.arm64.exe").write_bytes(program_image(0xAA64, imports))
+        return {"STEAM_COMPAT_INSTALL_PATH": str(game.parent)}
+
+    def test_x64_dlls_an_arm64_game_imports_are_not_placed(self):
+        proton = self.proton()
+        env = self.arm64_game(["MSVCP140.dll", "D3DCOMPILER_47.dll"])
+        names = ["concrt140", "d3dcompiler_47", "msvcp140", "vcruntime140"]
+        self.component("vc", names, {"system32/%s.dll" % name: self.pe_image(0x8664) for name in names})
+        self.pick("vc")
+        for _ in range(2):
+            placed, _ = self.apply(proton, env)
+            self.assertEqual(placed, ["concrt140", "vcruntime140"])
+            self.assertEqual(MODULE["pe_machine"](self.pfx / "system32/vcruntime140.dll"), 0x8664)
+            self.assertFalse((self.pfx / "system32/msvcp140.dll").exists())
+            self.assertFalse((self.pfx / "system32/d3dcompiler_47.dll").exists())
+
+    def test_a_deselected_component_a_game_displaced_does_not_come_back(self):
+        proton = self.proton()
+        (Path(proton).parent / "files/lib/wine/aarch64-windows/msvcp140.dll").write_bytes(self.pe_image(0xAA64))
+        self.component("vc", ["msvcp140"], {"system32/msvcp140.dll": self.pe_image(0x8664) + b"component"})
+        self.pick("vc")
+        self.apply(proton)
+        dll = self.pfx / "system32/msvcp140.dll"
+        env = self.arm64_game(["MSVCP140.dll"])
+        self.assertEqual(1, len(GAME_ENV["repair_foreign_system_dlls"](str(self.compat), str(proton), env)))
+        other = dll.with_name("msvcp140.dll.foreign-arch.7")
+        other.write_bytes(self.pe_image(0x8664) + b"native")
+        self.assertTrue(dll.with_name("msvcp140.dll.foreign-arch").is_file())
+        self.pick()
+        self.apply(proton, env)
+        self.assertFalse(dll.with_name("msvcp140.dll.foreign-arch").exists())
+        self.assertTrue(other.is_file())
+        other.unlink()
+        self.assertEqual([], GAME_ENV["restore_compatible_system_dlls"](str(self.compat), str(proton), {}))
+        self.assertEqual(0xAA64, MODULE["pe_machine"](dll))
+
+    def displaced(self, before=()):
+        proton = self.proton()
+        (Path(proton).parent / "files/lib/wine/aarch64-windows/msvcp140.dll").write_bytes(self.pe_image(0xAA64))
+        image = self.pe_image(0x8664) + b"component"
+        folder = self.pfx / "system32"
+        folder.mkdir(parents=True)
+        for name in before:
+            (folder / name).write_bytes(image)
+        self.component("vc", ["msvcp140"], {"system32/msvcp140.dll": image})
+        self.pick("vc")
+        self.apply(proton)
+        env = self.arm64_game(["MSVCP140.dll"])
+        self.assertEqual(1, len(GAME_ENV["repair_foreign_system_dlls"](str(self.compat), str(proton), env)))
+        return proton, env, folder
+
+    def test_a_displaced_component_deleted_from_the_store_does_not_come_back(self):
+        proton, env, folder = self.displaced()
+        shutil.rmtree(self.store / "vc")
+        self.pick()
+        self.apply(proton, env)
+        self.assertEqual([], list(folder.glob("*.foreign-arch*")))
+        self.assertEqual([], GAME_ENV["restore_compatible_system_dlls"](str(self.compat), str(proton), {}))
+        self.assertEqual({}, json.loads((self.compat / MODULE["STATE"]).read_text())["placed"])
+
+    def test_a_replacement_of_the_same_size_and_time_is_recorded_before_it_is_placed(self):
+        proton = self.proton()
+        first, second = (self.pe_image(0x8664) + text for text in (b"first", b"other"))
+        for cid, image in (("vc", first), ("vc2", second)):
+            self.component(cid, ["msvcp140"], {"system32/msvcp140.dll": image})
+            os.utime(self.store / cid / "system32/msvcp140.dll", (1000, 1000))
+        self.pick("vc")
+        self.apply(proton)
+        self.pick("vc2")
+        rel = "drive_c/windows/system32/msvcp140.dll"
+        recorded = []
+
+        def placing(*args):
+            recorded.append(json.loads((self.compat / MODULE["STATE"]).read_text())["placed"][rel]["digests"])
+            return place(*args)
+
+        place = MODULE["place"]
+        with mock.patch.dict(MODULE["apply"].__globals__, {"place": placing}):
+            self.apply(proton)
+        self.assertEqual(second, (self.pfx / "system32/msvcp140.dll").read_bytes())
+        self.assertEqual([[hashlib.sha256(image).hexdigest() for image in (first, second)]], recorded)
+
+    def test_an_identical_dll_set_aside_before_the_component_stays(self):
+        proton, env, folder = self.displaced(["msvcp140.dll.foreign-arch"])
+        self.assertEqual(2, len(list(folder.glob("*.foreign-arch*"))))
+        self.pick()
+        self.apply(proton, env)
+        self.assertEqual(["msvcp140.dll.foreign-arch"], [path.name for path in folder.glob("*.foreign-arch*")])
+
+    def test_a_deselected_components_original_outlives_a_game_that_cannot_load_it(self):
+        proton = self.proton()
+        original = self.pe_image(0x8664) + b"original"
+        (Path(proton).parent / "files/lib/wine/aarch64-windows/msvcp140.dll").write_bytes(self.pe_image(0xAA64))
+        self.pfx.joinpath("system32").mkdir(parents=True)
+        dll = self.pfx / "system32/msvcp140.dll"
+        dll.write_bytes(original)
+        self.component("vc", ["msvcp140"], {"system32/msvcp140.dll": self.pe_image(0x8664)})
+        self.pick("vc")
+        self.apply(proton)
+        self.assertNotEqual(original, dll.read_bytes())
+        self.pick()
+        env = self.arm64_game(["MSVCP140.dll"])
+        self.apply(proton, env)
+        self.assertEqual({}, json.loads((self.compat / MODULE["STATE"]).read_text())["files"])
+        self.assertEqual(1, len(GAME_ENV["repair_foreign_system_dlls"](str(self.compat), str(proton), env)))
+        self.assertEqual(0xAA64, MODULE["pe_machine"](dll))
+        self.assertEqual(1, len(GAME_ENV["restore_compatible_system_dlls"](str(self.compat), str(proton), {})))
+        self.assertEqual(original, dll.read_bytes())
+
+    def test_a_placed_dll_a_game_cannot_load_makes_proton_put_its_own_back(self):
+        proton = self.proton()
+        self.component("vc", ["msvcp140"], {"system32/msvcp140.dll": self.pe_image(0x8664)})
+        self.pick("vc")
+        self.apply(proton)
+        (self.compat / "config_info").write_text("placed")
+        self.apply(proton, self.arm64_game(["MSVCP140.dll"]))
+        self.assertFalse((self.pfx / "system32/msvcp140.dll").exists())
+        self.assertFalse((self.compat / "config_info").exists())
+
+    def test_an_interrupted_removal_already_told_proton_to_rebuild(self):
+        proton = self.proton()
+        self.component("vc", ["msvcp140"], {"system32/msvcp140.dll": self.pe_image(0x8664)})
+        self.pick("vc")
+        self.apply(proton)
+        (self.compat / "config_info").write_text("placed")
+        placed = self.pfx / "system32/msvcp140.dll"
+        unlink = Path.unlink
+
+        def stop_after(path, *args, **kwargs):
+            unlink(path, *args, **kwargs)
+            if path == placed:
+                raise KeyboardInterrupt
+
+        with mock.patch.object(Path, "unlink", stop_after), self.assertRaises(KeyboardInterrupt):
+            self.apply(proton, self.arm64_game(["MSVCP140.dll"]))
+        self.assertFalse(placed.exists())
+        self.assertFalse((self.compat / "config_info").exists())
+
+    def test_an_original_proton_cannot_use_is_left_out_and_proton_rebuilds(self):
+        proton = self.proton()
+        placed = self.pfx / "system32/msvcp140.dll"
+        placed.parent.mkdir(parents=True)
+        placed.write_bytes(self.pe_image(0x14C))
+        self.component("vc", ["msvcp140"], {"system32/msvcp140.dll": self.pe_image(0x8664)})
+        self.pick("vc")
+        self.apply(proton)
+        self.assertEqual(MODULE["pe_machine"](placed), 0x8664)
+        (self.compat / "config_info").write_text("placed")
+        self.apply(proton, self.arm64_game(["MSVCP140.dll"]))
+        self.assertFalse(placed.exists())
+        self.assertFalse((self.compat / "config_info").exists())
 
     def test_deselected_component_restores_the_saved_x64_dll(self):
         proton = self.proton()
@@ -766,7 +940,7 @@ class WinComponentsTest(unittest.TestCase):
         globals_ = GAME_ENV["win_components"].__globals__
         real = runpy.run_path(str(BIN / "droiddeck-wincomponents"))
         real["apply"].__defaults__ = (self.selection, self.store, self.selection.parent / "no-pending.json", None, None, None, None)
-        with mock.patch.dict(globals_, {"runpy": mock.Mock(run_path=lambda _path: real)}):
+        with mock.patch.dict(globals_, {"runpy": mock.Mock(run_path=lambda _path, **_: real)}):
             self.assertEqual(GAME_ENV["win_components"](str(self.compat) + "/", "2571976725"), "openal32=n,b")
             self.assertEqual(GAME_ENV["win_components"]("", "2571976725"), "")
 
@@ -782,7 +956,7 @@ class WinComponentsTest(unittest.TestCase):
         globals_ = GAME_ENV["win_components"].__globals__
         real = runpy.run_path(str(BIN / "droiddeck-wincomponents"))
         real["apply"].__defaults__ = (self.selection, self.store, self.selection.parent / "no-pending.json", None, None, None, None)
-        with mock.patch.dict(globals_, {"runpy": mock.Mock(run_path=lambda _path: real)}):
+        with mock.patch.dict(globals_, {"runpy": mock.Mock(run_path=lambda _path, **_: real)}):
             self.assertEqual(GAME_ENV["win_components"](str(self.compat), "2571976725", str(self.mono_proton / "proton")),
                              "mscoree=n,b")
         registry = MODULE["RegistryFile"](user)
@@ -933,7 +1107,7 @@ class WinComponentsTest(unittest.TestCase):
         globals_ = GAME_ENV["win_components"].__globals__
         real = runpy.run_path(str(BIN / "droiddeck-wincomponents"))
         real["apply"].__defaults__ = (self.selection, self.store, self.selection.parent / "no-pending.json", None, None, None, None)
-        with mock.patch.dict(globals_, {"runpy": mock.Mock(run_path=lambda _path: real)}):
+        with mock.patch.dict(globals_, {"runpy": mock.Mock(run_path=lambda _path, **_: real)}):
             for program in ("Game.exe", "./Game.exe"):
                 self.assertEqual(GAME_ENV["win_components"](str(self.compat), "2571976725", program=program),
                                  "mscoree=n,b;mscorwks=n,b;openal32=n,b")

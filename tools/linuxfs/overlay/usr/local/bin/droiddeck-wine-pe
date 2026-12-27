@@ -1,9 +1,12 @@
 #!/usr/bin/python3
 import os
 import re
+import stat
 from pathlib import Path
 
 
+VC_RUNTIME = re.compile(r"(msvc[pr]\d.*|vcruntime\d.*|vcomp\d*|vcamp\d.*|vccorlib\d.*|concrt\d.*|mfcm?\d.*)\.dll",
+                        re.IGNORECASE)
 CONFIG_LIMIT = 1 << 20
 PE_MACHINES = {
     "system32": ("aarch64-windows", frozenset((0xAA64, 0xA641))),
@@ -207,12 +210,35 @@ def pe_file_version(path):
     return int.from_bytes(image[at + 10:at + 12], "little")
 
 
+class ImageReader:
+    def __init__(self, source):
+        self.source, self.size = source, os.fstat(source.fileno()).st_size
+
+    def __len__(self):
+        return self.size
+
+    def __getitem__(self, part):
+        start = part.start or 0
+        self.source.seek(start)
+        data = self.source.read(max(0, part.stop - start))
+        if len(data) < min(part.stop, self.size) - start:
+            raise OSError("the file ended early")
+        return data
+
+    def text(self, at, limit=512):
+        name, end, _ = self[at:at + limit].partition(b"\0")
+        return name.decode("ascii", "replace").lower() if end else None
+
+
 def pe_imports(path):
     try:
         with open(path, "rb") as source:
-            image = source.read()
+            return image_imports(ImageReader(source))
     except OSError:
         return None
+
+
+def image_imports(image):
     try:
         if image[:2] != b"MZ":
             return None
@@ -259,11 +285,11 @@ def pe_imports(path):
                 name_rva = int.from_bytes(image[entry + field:entry + field + 4], "little")
                 if not name_rva:
                     break
-                name = offset(name_rva)
-                end = image.find(b"\0", name) if name is not None else -1
-                if end < 0:
+                at = offset(name_rva)
+                name = image.text(at) if at is not None else None
+                if name is None:
                     return None
-                names.add(image[name:end].decode("ascii", "replace").lower())
+                names.add(name)
                 entry += step
         return names
     except (IndexError, ValueError):
@@ -271,6 +297,9 @@ def pe_imports(path):
 
 
 PROGRAM_IMPORTS = {}
+GAME_IMPORTS = {}
+GAME_DEPTH = 4
+FOREIGN_SUFFIX = ".foreign-arch"
 
 
 def program_imports(builtins):
@@ -297,13 +326,74 @@ def program_imports(builtins):
     return PROGRAM_IMPORTS[key]
 
 
-def machine_compatible(path, machines, machine=None, builtins=None, name=None):
+def game_root(env, program=None):
+    game = (env or {}).get("STEAM_COMPAT_INSTALL_PATH")
+    if not game or not program:
+        return game
+    root = os.path.join(os.path.realpath(game), "")
+    folder = os.path.realpath(os.path.dirname(program))
+    return folder if os.path.join(folder, "").startswith(root) else game
+
+
+def arm_kinds(path):
+    machine = pe_machine(path)
+    kinds = {"arm64"} if machine == 0xAA64 else set()
+    if machine in (0xAA64, 0x8664) and pe_has_arm64ec_metadata(path):
+        kinds.add("arm64ec")
+    return kinds
+
+
+def regular_file(path):
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def walk_game(root):
+    depths = {str(parent): -1 for parent in Path(root).parents}
+    for top, dirs, files in os.walk(root, followlinks=True):
+        real = os.path.realpath(top)
+        depth = os.path.relpath(top, root).count(os.sep)
+        if depths.get(real, depth + 1) <= depth:
+            dirs[:] = []
+            continue
+        depths[real] = depth
+        if depth >= GAME_DEPTH:
+            dirs[:] = []
+        yield top, files
+
+
+def game_imports(folder):
+    key = str(folder)
+    if key not in GAME_IMPORTS:
+        imports = {"arm64": set(), "arm64ec": set()}
+        programs, libraries = [], []
+        for top, files in walk_game(os.path.realpath(folder)):
+            programs += [os.path.join(top, name) for name in files if name.lower().endswith(".exe")]
+            libraries += [os.path.join(top, name) for name in files if name.lower().endswith(".dll")]
+        programs = {path: kinds for path in filter(regular_file, programs) if (kinds := arm_kinds(path))}
+        started = set().union(*programs.values())
+        images = {**programs, **{path: arm_kinds(path) & started for path in filter(regular_file, libraries if started else ())}}
+        for path, kinds in images.items():
+            names = pe_imports(path) or set() if kinds else set()
+            for kind in kinds:
+                imports[kind] |= names
+        GAME_IMPORTS[key] = (frozenset(imports["arm64"]), frozenset(imports["arm64ec"]))
+    return GAME_IMPORTS[key]
+
+
+def machine_compatible(path, machines, machine=None, builtins=None, name=None, game=None):
     machine = pe_machine(path) if machine is None else machine
     if machine == 0x8664 and 0xA641 in machines:
         if pe_has_arm64ec_metadata(path):
             return True
         imported = program_imports(builtins) if builtins is not None else None
-        return imported is not None and (name or Path(path).name).lower() not in imported
+        name = (name or Path(path).name).lower()
+        if imported is None or name in imported:
+            return False
+        arm64, arm64ec = game_imports(game) if game else ((), ())
+        return name not in arm64 and not (name in arm64ec and VC_RUNTIME.fullmatch(name))
     if machine == 0x8664 and pe_has_arm64ec_metadata(path):
         return False
     return machine in machines
