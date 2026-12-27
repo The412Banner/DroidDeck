@@ -201,8 +201,9 @@ class RumbleComponent : SessionPart() {
 
     private fun target(slot: Int): Motors? {
         JoyCon.vrRumbleDevice(slot)?.let { hand -> return if (hand == PadBridge.NO_CONTROLLER) null else motors(hand) }
-        val left = PadBridge.joyConForSlot(slot, JoyCon.LEFT)
-        val right = PadBridge.joyConForSlot(slot, JoyCon.RIGHT)
+        val player = PadBridge.playerForNode(slot)
+        val left = PadBridge.joyConForSlot(player, JoyCon.LEFT)
+        val right = PadBridge.joyConForSlot(player, JoyCon.RIGHT)
         if (left != PadBridge.NO_CONTROLLER && right != PadBridge.NO_CONTROLLER) {
             val key = (left.toLong() shl 32) or (right.toLong() and 0xFFFFFFFFL)
             joyConPairs[key]?.let { return it }
@@ -210,7 +211,7 @@ class RumbleComponent : SessionPart() {
             val r = motors(right)
             if (l != null && r != null) return JoyConPairMotors(l, r) { part, owner -> partOwnedByOther(part, owner) }.also { joyConPairs[key] = it }
         }
-        val id = PadBridge.controllerForSlot(slot)
+        val id = PadBridge.controllerForSlot(player)
         if (id != PadBridge.NO_CONTROLLER && deviceConnected(id)) motors(id)?.let { return it }
         return activeMotors(id) ?: phone
     }

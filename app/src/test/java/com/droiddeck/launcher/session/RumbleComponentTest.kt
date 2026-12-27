@@ -121,6 +121,21 @@ class RumbleComponentTest {
         assertFalse(pad.vibrating)
     }
 
+    @Test fun playersPastTheMouseFeelTheirOwnEffects() {
+        val pads = mapOf(PAD_ID to FakeMotors(), SECOND_PAD_ID to FakeMotors(), THIRD_PAD_ID to FakeMotors())
+        rumble.controllerMotors = { pads[it] }
+        activeController(PAD_ID, slot = 3)
+        activeController(SECOND_PAD_ID, slot = 4)
+        activeController(THIRD_PAD_ID, slot = PadBridge.SLOTS - 1)
+        effect(slot = 5)
+        assertEquals(listOf(false, true, false), pads.values.map { it.vibrating })
+        effect(slot = 5, strong = 0, weak = 0)
+        effect(slot = PadBridge.SLOTS)
+        assertEquals(listOf(false, false, true), pads.values.map { it.vibrating })
+        effect(slot = 3)
+        assertEquals(listOf(true, false, true), pads.values.map { it.vibrating })
+    }
+
     @Test fun aHeldEffectStopsWhenTheProcessThatStartedItIsGone() {
         val pad = FakeMotors()
         var alive = true

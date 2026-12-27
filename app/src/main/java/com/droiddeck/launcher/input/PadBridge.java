@@ -23,7 +23,7 @@ import java.util.function.Supplier;
 
 public final class PadBridge {
     private static final String TAG = "PadBridge";
-    public static final int SLOTS = 4;
+    public static final int SLOTS = 10;
     public static final int LEFT_STICK = 1;
     public static final int RIGHT_STICK = 2;
     private static final float DEAD_ZONE = 0.12f;
@@ -57,6 +57,15 @@ public final class PadBridge {
         android.os.HandlerThread thread = new android.os.HandlerThread("qam-chord", android.os.Process.THREAD_PRIORITY_DISPLAY);
         thread.start();
         chordHandler = new Handler(thread.getLooper());
+    }
+
+    static int nodeForPlayer(int player) {
+        return player < FakeInputWriter.MOUSE_SLOT ? player : player + 1;
+    }
+
+    public static int playerForNode(int node) {
+        if (node == FakeInputWriter.MOUSE_SLOT) return NO_CONTROLLER;
+        return node > FakeInputWriter.MOUSE_SLOT && node <= SLOTS ? node - 1 : node;
     }
 
     private final File fakeInputDir;
@@ -1630,7 +1639,7 @@ public final class PadBridge {
         PadState output = physicalRoutes[slot] == null ? playerStates[slot] : physicalRoutes[slot].route(playerStates[slot]);
         FakeInputWriter player = playerWriters[slot];
         if (player == null) {
-            player = new FakeInputWriter(fakeInputDir.getAbsolutePath(), slot);
+            player = new FakeInputWriter(fakeInputDir.getAbsolutePath(), nodeForPlayer(slot));
             if (!player.open()) {
                 statDropped++;
                 return;

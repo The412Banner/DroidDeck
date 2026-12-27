@@ -704,6 +704,13 @@ class InputUdevPreloadTest(unittest.TestCase):
             "nothing added scan -1",
         ])
 
+    def test_every_player_is_listed_and_the_mouse_is_not(self):
+        nodes = [0, 1, 2, 3, 4, 5, 10]
+        pads = self.pad_dir("players", *(f"event{node}" for node in nodes))
+        listed = " ".join(f"/sys/devices/droiddeck{node}/droiddeck-input{node}/event{node}" for node in nodes if node != 4)
+        self.assertEqual(self.run_program("enumerate", pads=pads, slots=";".join(f"{node}=/pad" for node in nodes))[0],
+                         f"scan {listed} real0")
+
     def identity(self, pads=None, **extra):
         return self.run_program("identity", pads=pads, extra=extra)
 

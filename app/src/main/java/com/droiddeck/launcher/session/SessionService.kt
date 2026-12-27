@@ -1711,7 +1711,7 @@ class SessionService : Service() {
     /** False when a thawed session's virtual pads could not be put back: its programs need them. */
     private fun addControllerEnvironment(guest: MutableList<String>, fakeInputDir: File, sessionDir: File): Boolean {
         DirectControllerSwitch.clear(this)
-        FakeInputWriter.prepareRingSlots(fakeInputDir, 5)
+        FakeInputWriter.prepareRingSlots(fakeInputDir)
         val builtinPad = SessionPrefs.builtinPad(this)
         val hiddenPad = SessionState.mode == MODE_STEAM && !builtinPad &&
             !com.droiddeck.launcher.input.PadBridge.anyControllerConnected()

@@ -401,29 +401,29 @@ class PadBridgeQamTest {
     }
 
     @Test fun theLastPlayerSlotGoesToTheFirstOfTwoSettlingControllers() {
-        for (id in 10..12) bridge.onKeyEvent(key(controller(id = id), KeyEvent.KEYCODE_BUTTON_X))
-        val first = controller(id = 13)
+        for (id in 100 until 100 + PadBridge.SLOTS - 1) bridge.onKeyEvent(key(controller(id = id), KeyEvent.KEYCODE_BUTTON_X))
+        val first = controller(id = 200)
         bridge.controllerAdded()
-        val second = controller(id = 14)
+        val second = controller(id = 201)
         bridge.controllerAdded()
         assertFalse(bridge.onKeyEvent(key(second, KeyEvent.KEYCODE_BUTTON_X)))
-        assertNull(JoyConPadTest.RecordingWriter.pads[3])
+        assertNull(JoyConPadTest.RecordingWriter.pads[PadBridge.nodeForPlayer(PadBridge.SLOTS - 1)])
         advance(PadBridge.CONTROLLER_SETTLE_MS)
         assertFalse(bridge.onKeyEvent(key(second, KeyEvent.KEYCODE_BUTTON_X)))
         assertTrue(bridge.onKeyEvent(key(first, KeyEvent.KEYCODE_BUTTON_X)))
-        assertEquals(first.id, PadBridge.controllerForSlot(3))
+        assertEquals(first.id, PadBridge.controllerForSlot(PadBridge.SLOTS - 1))
     }
 
     @Test fun theControllerThatGetsTheLastPlayerSlotDoesNotWaitForIt() {
-        for (id in 10..12) bridge.onKeyEvent(key(controller(id = id), KeyEvent.KEYCODE_BUTTON_X))
-        val first = controller(id = 13, product = 1)
+        for (id in 100 until 100 + PadBridge.SLOTS - 1) bridge.onKeyEvent(key(controller(id = id), KeyEvent.KEYCODE_BUTTON_X))
+        val first = controller(id = 200, product = 1)
         val node = touchpad(first)
-        val second = controller(id = 14)
+        val second = controller(id = 201)
         bridge.controllerAdded()
         assertFalse(bridge.onKeyEvent(key(second, KeyEvent.KEYCODE_BUTTON_X)))
         assertTrue(bridge.onTouchpadButton(touchpadButton(node, MotionEvent.ACTION_BUTTON_PRESS)))
         assertTrue(bridge.onKeyEvent(key(first, KeyEvent.KEYCODE_BUTTON_X)))
-        assertEquals(first.id, PadBridge.controllerForSlot(3))
+        assertEquals(first.id, PadBridge.controllerForSlot(PadBridge.SLOTS - 1))
         assertFalse(bridge.onKeyEvent(key(second, KeyEvent.KEYCODE_BUTTON_X)))
     }
 

@@ -4917,7 +4917,7 @@ static int poll_fake(struct pollfd *fds, nfds_t nfds, int timeout,
 // a report ends it at once, and the thread's other work still runs every idle_poll_ms(). A turn that polls in
 // any other way, leaves out a pad or follows recent haptics, which have no descriptor, keeps its own sleep.
 struct PadPollLoop {
-  static constexpr int MAX_FDS = 8;
+  static constexpr int MAX_FDS = 16;
   static constexpr uint64_t MAX_SLEEP_US = 5000;
   // A pad at rest reports every 100 ms, one in use every 4 to 8 ms.
   static constexpr uint64_t BUSY_GAP_US = 50000;

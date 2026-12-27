@@ -21,7 +21,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-#define RING_MAX 4
+#define RING_MOUSE 4
 #define UINPUT_BASE 16
 #define PAD_MAX 64
 #define EVENT_MINOR_BASE 64
@@ -57,6 +57,10 @@ struct pad {
 
 static const char *ring_uevent_format(void);
 
+static int is_ring_pad(long slot) {
+  return slot >= 0 && slot < UINPUT_BASE && slot != RING_MOUSE;
+}
+
 static struct pad pads[PAD_MAX];
 static struct pad parents[PAD_MAX];
 static int pad_count;
@@ -89,7 +93,7 @@ static void discover_pads(void) {
     char *end;
     long slot = strtol(entry, &end, 10);
 
-    if (end != entry && *end == '=' && slot >= 0 && slot < RING_MAX) {
+    if (end != entry && *end == '=' && is_ring_pad(slot)) {
       struct pad *pad = &pads[slot];
 
       if (pad->devnode[0] == '\0') {
@@ -492,7 +496,7 @@ static int ring_pad_slot(int fd) {
     const char *next = strchr(entry, ';');
     size_t length;
 
-    if (end != entry && *end == '=' && slot >= 0 && slot < RING_MAX) {
+    if (end != entry && *end == '=' && is_ring_pad(slot)) {
       length = next != NULL ? (size_t)(next - end - 1) : strlen(end + 1);
       if (length < sizeof(path)) {
         memcpy(path, end + 1, length);

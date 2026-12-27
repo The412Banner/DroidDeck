@@ -370,17 +370,17 @@ class JoyConPadTest {
     }
 
     @Test fun aSettlingJoyConPairSharesTheLastPlayerSlot() {
-        repeat(3) { tap(controller(0x045e, 0x0b13), KeyEvent.KEYCODE_BUTTON_A, BTN_SOUTH) }
+        repeat(LAST_PLAYER) { tap(controller(0x045e, 0x0b13), KeyEvent.KEYCODE_BUTTON_A, BTN_SOUTH) }
         bridge.controllerAdded()
         assertTrue(press(right, KeyEvent.KEYCODE_BUTTON_A, BTN_SOUTH))
-        assertEquals(left.id, PadBridge.joyConForSlot(3, JoyCon.LEFT))
-        assertEquals(right.id, PadBridge.joyConForSlot(3, JoyCon.RIGHT))
+        assertEquals(left.id, PadBridge.joyConForSlot(LAST_PLAYER, JoyCon.LEFT))
+        assertEquals(right.id, PadBridge.joyConForSlot(LAST_PLAYER, JoyCon.RIGHT))
         settle()
-        assertTrue(pad(3).isDown(PadState.A))
+        assertTrue(pad(LAST_PLAYER).isDown(PadState.A))
     }
 
     @Test fun aSettlingJoyConPairDoesNotTakeTheLastSlotFromAnEarlierController() {
-        repeat(3) { tap(controller(0x045e, 0x0b13), KeyEvent.KEYCODE_BUTTON_A, BTN_SOUTH) }
+        repeat(LAST_PLAYER) { tap(controller(0x045e, 0x0b13), KeyEvent.KEYCODE_BUTTON_A, BTN_SOUTH) }
         bridge.setExcluded { it == left.id || it == right.id }
         val first = controller(0x045e, 0x0b13)
         joyCon(LEFT_PRODUCT, MotionEvent.AXIS_X, MotionEvent.AXIS_Y)
@@ -389,21 +389,38 @@ class JoyConPadTest {
         assertFalse(press(laterRight, KeyEvent.KEYCODE_BUTTON_A, BTN_SOUTH))
         settle()
         assertTrue(press(first, KeyEvent.KEYCODE_BUTTON_A, BTN_SOUTH))
-        assertEquals(first.id, PadBridge.controllerForSlot(3))
+        assertEquals(first.id, PadBridge.controllerForSlot(LAST_PLAYER))
         assertFalse(press(laterRight, KeyEvent.KEYCODE_BUTTON_A, BTN_SOUTH))
     }
 
     @Test fun aSettlingJoyConPairLeavesTheOtherFreeSlotToTheNextController() {
-        repeat(2) { tap(controller(0x045e, 0x0b13), KeyEvent.KEYCODE_BUTTON_A, BTN_SOUTH) }
+        repeat(LAST_PLAYER - 1) { tap(controller(0x045e, 0x0b13), KeyEvent.KEYCODE_BUTTON_A, BTN_SOUTH) }
         val next = controller(0x045e, 0x0b13)
         val last = controller(0x045e, 0x0b13)
         bridge.controllerAdded()
         assertFalse(press(last, KeyEvent.KEYCODE_BUTTON_A, BTN_SOUTH))
         assertTrue(press(next, KeyEvent.KEYCODE_BUTTON_A, BTN_SOUTH))
         settle()
-        assertEquals(left.id, PadBridge.joyConForSlot(3, JoyCon.LEFT))
-        assertEquals(right.id, PadBridge.joyConForSlot(3, JoyCon.RIGHT))
-        assertTrue(pad(2).isDown(PadState.A))
+        assertEquals(left.id, PadBridge.joyConForSlot(LAST_PLAYER, JoyCon.LEFT))
+        assertEquals(right.id, PadBridge.joyConForSlot(LAST_PLAYER, JoyCon.RIGHT))
+        assertTrue(pad(LAST_PLAYER - 1).isDown(PadState.A))
+    }
+
+    @Test fun everyPlayerGetsADeviceOfItsOwnBesideTheMouse() {
+        val players = List(PadBridge.SLOTS) { controller(0x045e, 0x0b13) }
+        for (player in players) tap(player, KeyEvent.KEYCODE_BUTTON_A, BTN_SOUTH)
+        assertEquals((0..PadBridge.SLOTS).toSet() - FakeInputWriter.MOUSE_SLOT, RecordingWriter.pads.keys.toSet())
+        assertEquals(players.map { it.id }, List(PadBridge.SLOTS) { PadBridge.controllerForSlot(it) })
+        assertFalse(press(controller(0x045e, 0x0b13), KeyEvent.KEYCODE_BUTTON_A, BTN_SOUTH))
+        assertTrue(press(players.last(), KeyEvent.KEYCODE_BUTTON_X, 0x133))
+        assertEquals(listOf(LAST_PLAYER), (0 until PadBridge.SLOTS).filter { pad(it).isDown(PadState.X) })
+    }
+
+    @Test fun theFirstFourPlayersKeepTheirDeviceNumbers() {
+        assertEquals(listOf(0, 1, 2, 3, 5, 6, 7, 8, 9, 10), List(PadBridge.SLOTS, PadBridge::nodeForPlayer))
+        assertEquals((0 until PadBridge.SLOTS).toList(), List(PadBridge.SLOTS) { PadBridge.playerForNode(PadBridge.nodeForPlayer(it)) })
+        assertEquals(-1, PadBridge.playerForNode(FakeInputWriter.MOUSE_SLOT))
+        assertEquals(16, PadBridge.playerForNode(16))
     }
 
     @Test fun inputFromACompletePairDoesNotSeatAThirdJoyConEarly() {
@@ -449,7 +466,7 @@ class JoyConPadTest {
         tap(right, KeyEvent.KEYCODE_BUTTON_R1, BTN_TR)
     }
 
-    private fun pad(slot: Int): PadState = RecordingWriter.pads[slot] ?: PadState()
+    private fun pad(slot: Int): PadState = RecordingWriter.pads[PadBridge.nodeForPlayer(slot)] ?: PadState()
 
     private fun assertPaddles(device: InputDevice, leftCode: Int, rightCode: Int) {
         assertTrue(bridge.onKeyEvent(key(device, leftCode, 0)))
@@ -514,6 +531,7 @@ class JoyConPadTest {
         const val LEFT_PRODUCT = 0x2006
         const val RIGHT_PRODUCT = 0x2007
         const val BTN_SOUTH = 0x130
+        const val LAST_PLAYER = PadBridge.SLOTS - 1
         const val BTN_NORTH = 0x133
         const val BTN_Z = 0x135
         const val BTN_TL = 0x136
