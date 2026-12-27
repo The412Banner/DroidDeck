@@ -40,6 +40,7 @@ volatile int g_release_unpaced = 1;
 volatile int g_fps_limit;
 atomic_int g_tick_mhz;
 static int64_t g_scene_due_ns;
+static int64_t g_panel_period_ns;
 static atomic_int g_stream_on;
 static struct { unsigned ticks, ticks_late_2ms, commit_renders; int64_t tick_late_ns, tick_late_max_ns; } g_pace;
 static struct { unsigned ticks; } g_perf;
@@ -313,7 +314,7 @@ int main(void) {
             on_vsync(frame);
             assert(renders - r0 == (i % (120 / fps) == 0));
             if (renders != r0)
-                g_scene_due_ns = scene_next_due(scene_clock, g_scene_due_ns, fps);
+                g_scene_due_ns = scene_next_due(scene_clock, g_scene_due_ns, fps, g_panel_period_ns);
         }
     }
 
@@ -382,6 +383,21 @@ int main(void) {
     scene_set_due(clock_ns);
     assert(g_scene_due_ns > clock_ns && g_scene_due_ns <= clock_ns + 34 * ms);
 
+    /* without ticks the 8 ms timer keeps the average rate of the limit */
+    const int64_t measured = g_panel_period_ns;
+    g_panel_period_ns = 16711229;
+    g_last_vsync_ns = clock_ns - 200 * ms;
+    int scenes = 0;
+    for (int i = 0; i < 1250; i++) {
+        clock_ns += 8 * ms;
+        if (scene_held_for_limit(clock_ns, g_scene_due_ns, g_fps_limit, 0, 0)) continue;
+        scene_set_due(clock_ns);
+        scenes++;
+    }
+    assert(scenes >= 298 && scenes <= 301);
+    g_panel_period_ns = measured;
+    g_last_vsync_ns = clock_ns;
+
     /* a limit below the tick rate, an unknown tick rate, streaming and frame generation pace on the tick as before */
     for (int c = 0; c < 6; c++) {
         g_fps_limit = c == 0 ? 60 : c == 1 ? 30 : c == 2 ? 58 : 60;
@@ -424,7 +440,8 @@ class RenderOnCommitTest(unittest.TestCase):
         functions = ('nominal_refresh_ns', 'scene_held_for_limit', 'limit_left_to_ticks', 'scene_set_due', 'commit_renders_on', 'tick_takes_scene', 'render_on_commit', 'schedule_render', 'scene_waits_for_game', 'on_commit_idle',
                      'bfi_blocked', 'bfi_update', 'bfi_tick', 'on_vsync')
         self.assertIn('scene_set_due(scene_clock_ns);', render)
-        harness = PREAMBLE + extract_timer(source, 'scene_next_due') + '\n'
+        harness = PREAMBLE + '\n'.join(extract_timer(source, name) for name in (
+            'track_panel_period', 'limit_even_interval', 'scene_next_due')) + '\n'
         harness += '\n'.join(extract_function(source, name) for name in functions) + CHECKS
         with tempfile.TemporaryDirectory(prefix='droiddeck-render-on-commit-') as folder:
             path = Path(folder)

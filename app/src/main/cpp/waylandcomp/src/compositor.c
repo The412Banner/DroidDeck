@@ -386,6 +386,7 @@ static void pace_note_buffer(const void *buffer) {
 static int64_t g_last_vsync_ns;
 static int64_t g_tick_vsync_ns;
 static int64_t g_refresh_ns = 16666667;
+static int64_t g_panel_period_ns;
 static struct wl_event_source *g_fallback_timer;
 static int g_fallback_armed;
 
@@ -652,12 +653,38 @@ static int on_release_timer(int fd, uint32_t mask, void *data) {
 
 static void describe(const struct surface *s, char *out, size_t size);
 
+static int64_t track_panel_period(int64_t period, int64_t gap) {
+    static int skips;
+    if (gap < 3000000LL) return period;
+    if (gap >= 100000000LL) {
+        skips = 0;
+        return period;
+    }
+    if (period <= 0) return gap;
+    const int64_t refreshes = (gap + period / 2) / period;
+    skips = refreshes > 1 ? skips + 1 : 0;
+    if (refreshes < 1 || skips >= 8) return gap;
+    const int64_t measured = gap / refreshes, change = measured - period;
+    if (change > period / 20 || change < -period / 20) return gap;
+    return period + change / 32;
+}
+
+/* Panels are rarely at exactly 60 or 120 Hz, and a deadline counted in 1/limit drifts against their refreshes. */
+static int64_t limit_even_interval(int limit, int64_t period) {
+    if (limit <= 0 || period <= 0) return 0;
+    const int64_t interval = 1000000000LL / limit;
+    const int64_t even = (interval + period / 2) / period * period;
+    const int64_t off = even > interval ? even - interval : interval - even;
+    return off <= interval / 100 ? even : 0;
+}
+
 static void release_buffer(struct surface *s, struct wl_resource *buffer, int64_t since_ns, struct surface *holder) {
     /* No allocation or immediate-release fallback is allowed for a quarantined
      * DMA-BUF. Existing queued releases stay held; their timer is disarmed. */
     if (buffer_release_blocked(buffer)) return;
     const int limit = g_fps_limit;
-    const int64_t interval = limit > 0 ? 1000000000LL / limit : g_refresh_ns;
+    const int64_t even = limit_even_interval(limit, g_panel_period_ns);
+    const int64_t interval = even ? even : limit > 0 ? 1000000000LL / limit : g_refresh_ns;
     int paced = !g_release_unpaced && interval > 0 && g_release_timer_fd >= 0;
     if (paced && s->releases_pending >= RELEASE_PACE_DEPTH) {
         paced = 0;
@@ -3385,13 +3412,15 @@ unsigned droiddeck_stream_frames(void) { return atomic_load(&g_stream_frames); }
 
 static int64_t g_scene_due_ns;
 
-static int scene_held_for_limit(int64_t now, int64_t due, int limit, int unpaced) {
+static int scene_held_for_limit(int64_t now, int64_t due, int limit, int unpaced, int64_t period) {
     if (limit <= 0 || unpaced || due <= 0) return 0;
-    return now < due - 1000000LL;
+    return now < due - (limit_even_interval(limit, period) ? period / 2 : 1000000LL);
 }
 
-static int64_t scene_next_due(int64_t now, int64_t due, int limit) {
+static int64_t scene_next_due(int64_t now, int64_t due, int limit, int64_t period) {
     if (limit <= 0) return 0;
+    const int64_t even = limit_even_interval(limit, period);
+    if (even) return now + even;
     const int64_t interval = 1000000000LL / limit;
     return due > 0 && now - due < interval ? due + interval : now + interval;
 }
@@ -3407,7 +3436,8 @@ static int limit_left_to_ticks(void) {
 
 /* Scenes that are not held would push the deadline ahead, and a lower limit would then wait for it. */
 static void scene_set_due(int64_t now) {
-    g_scene_due_ns = limit_left_to_ticks() ? 0 : scene_next_due(now, g_scene_due_ns, g_fps_limit);
+    const int64_t period = now - g_last_vsync_ns < 100000000LL ? g_panel_period_ns : 0;
+    g_scene_due_ns = limit_left_to_ticks() ? 0 : scene_next_due(now, g_scene_due_ns, g_fps_limit, period);
 }
 
 static struct wl_event_source *g_answer_source, *g_pictures_source;
@@ -3746,7 +3776,7 @@ static void render_scene(int64_t scene_clock_ns) {
 static int on_fallback_timer(void *data) {
     g_fallback_armed = 0;
     if (!g_dirty) return 0;
-    if (scene_held_for_limit(now_ns(), g_scene_due_ns, g_fps_limit, g_release_unpaced || limit_left_to_ticks()))
+    if (scene_held_for_limit(now_ns(), g_scene_due_ns, g_fps_limit, g_release_unpaced || limit_left_to_ticks(), 0))
         schedule_render();
     else render_scene(now_ns());
     return 0;
@@ -3866,6 +3896,8 @@ static void on_vsync(int64_t frame_time_ns) {
     }
     g_last_vsync_ns = now;
     g_tick_spare = g_rendered_tick_ns != g_tick_vsync_ns;
+    if (frame_time_ns > 0 && g_tick_vsync_ns > 0)
+        g_panel_period_ns = track_panel_period(g_panel_period_ns, frame_time_ns - g_tick_vsync_ns);
     g_tick_vsync_ns = frame_time_ns;
     int tick_change = 0;
     if (vkp_apply_window_request()) tick_change = 1;
@@ -3896,7 +3928,8 @@ static void on_vsync(int64_t frame_time_ns) {
         !vkp_framegen_active() && frame_time_ns > 0 && frame_time_ns <= now &&
         now - frame_time_ns < nominal_refresh_ns())
         clock_ns = frame_time_ns;
-    if (scene_held_for_limit(clock_ns, g_scene_due_ns, g_fps_limit, g_release_unpaced || limit_left_to_ticks())) return;
+    if (scene_held_for_limit(clock_ns, g_scene_due_ns, g_fps_limit, g_release_unpaced || limit_left_to_ticks(),
+                             g_panel_period_ns)) return;
     if (!scene_waits_for_game(now)) render_scene(clock_ns);
 }
 

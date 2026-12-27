@@ -11,7 +11,7 @@ SOURCE = REPO / 'app/src/main/cpp/waylandcomp/src/compositor.c'
 FUNCTIONS = (
     'pending_release_free', 'pending_releases_forget_surface', 'pending_releases_cancel',
     'pending_releases_apply', 'sync_holder', 'pending_releases_rehold', 'on_pending_release_buffer_destroyed',
-    'arm_release_timer', 'release_due_buffers', 'release_buffer', 'buffer_shown_elsewhere',
+    'arm_release_timer', 'release_due_buffers', 'limit_even_interval', 'release_buffer', 'buffer_shown_elsewhere',
     'drop_dmabuf',
 )
 
@@ -71,6 +71,9 @@ class SubsurfaceReleaseTest(unittest.TestCase):
 
     def test_desynchronized_child_is_released_without_a_parent_commit(self):
         self.check_case('desync')
+
+    def test_releases_follow_the_even_refreshes_of_the_panel(self):
+        self.check_case('even')
 
     def test_toplevel_release_pacing_is_unchanged(self):
         self.check_case('toplevel')

@@ -47,6 +47,7 @@ static struct wl_list g_pending_releases;
 static int g_release_timer_fd = 3;
 static int g_fps_limit;
 static int64_t g_refresh_ns = 8333333;
+static int64_t g_panel_period_ns;
 static int g_release_unpaced;
 static int64_t g_now = 1000000000LL;
 static int64_t g_armed;
@@ -209,6 +210,31 @@ static void toplevel_pacing_kept(void) {
     timer_fires(g_armed);
     check(&b, 1);
     check(&c, 0);
+}
+
+static void even_interval_paces_releases(void) {
+    const struct { int64_t period; int limit; int64_t interval; } cases[] = {
+        {16711229, 30, 2 * 16711229}, {8341675, 40, 3 * 8341675}, {11111111, 40, 25000000},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        struct surface s;
+        struct wl_resource a, b, c;
+        wl_list_init(&g_surfaces);
+        wl_list_init(&g_pending_releases);
+        surface_init(&s, ROLE_TOPLEVEL, NULL);
+        buffer_init(&a); buffer_init(&b); buffer_init(&c);
+        g_fps_limit = cases[i].limit;
+        g_panel_period_ns = cases[i].period;
+        present(&a); commit(&s, &a);
+        present(&b); commit(&s, &b);
+        present(&c); commit(&s, &c);
+        const int64_t start = g_now;
+        timer_fires(g_now);
+        check(&a, 1);
+        assert(g_armed == start + cases[i].interval);
+        timer_fires(g_armed);
+        check(&b, 1);
+    }
 }
 
 static void unpaced_sync_child(void) {
@@ -425,6 +451,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "cycled")) cycled_faster_than_releases();
     else if (!strcmp(argv[1], "desync")) desync_child_not_held();
     else if (!strcmp(argv[1], "toplevel")) toplevel_pacing_kept();
+    else if (!strcmp(argv[1], "even")) even_interval_paces_releases();
     else if (!strcmp(argv[1], "unpaced")) unpaced_sync_child();
     else if (!strcmp(argv[1], "destroyed")) holder_destroyed();
     else if (!strcmp(argv[1], "nested")) desync_parent_holds_sync_grandchild();

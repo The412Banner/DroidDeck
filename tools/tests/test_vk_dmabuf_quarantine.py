@@ -55,6 +55,8 @@ class VkDmabufQuarantineTest(unittest.TestCase):
             helpers += ['static void release_due_buffers(void);', 'static void arm_release_timer(void);',
                         function(comp, 'sync_holder')]
             names.insert(names.index('on_release_timer'), 'release_due_buffers')
+        if re.search(r'\bstatic int64_t limit_even_interval\(', comp):
+            helpers += ['static int64_t g_panel_period_ns;', function(comp, 'limit_even_interval')]
         depth = re.search(r'^#define RELEASE_PACE_DEPTH \d+$', comp, re.M)
         if depth:
             helpers += [depth.group(0),
