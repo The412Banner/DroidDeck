@@ -58,6 +58,9 @@ pkg/test-cursor-in-window
 g++ -std=c++17 -Wall -Wextra -Werror -UNDEBUG -I pkg/arch/src/gamescope/src \
   tools/gamescope/tests/composite-encoding.cpp -o pkg/test-composite-encoding
 pkg/test-composite-encoding
+g++ -std=c++17 -Wall -Wextra -Werror -UNDEBUG -I pkg/arch/src/gamescope/src \
+  tools/gamescope/tests/unconverted-frames.cpp -o pkg/test-unconverted-frames
+pkg/test-unconverted-frames
 g++ -std=c++17 -Wall -Wextra -Werror -UNDEBUG $(pkg-config --cflags libdrm) -I pkg/arch/src/gamescope/src \
   tools/gamescope/tests/composite-only-format.cpp -o pkg/test-composite-only-format
 pkg/test-composite-only-format

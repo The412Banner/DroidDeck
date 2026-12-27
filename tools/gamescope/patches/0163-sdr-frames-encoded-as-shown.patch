@@ -1,0 +1,153 @@
+--- a/src/backend.h
++++ b/src/backend.h
+@@ -201,6 +201,7 @@
+             bool bHDR10,
+             displaycolorimetry_t *displayColorimetry, EOTF *displayEOTF,
+             displaycolorimetry_t *outputEncodingColorimetry, EOTF *outputEncodingEOTF ) const = 0;
++        virtual bool ShowsSDRFramesUnconverted() const { return false; }
+ 
+         virtual const char *GetName() const = 0;
+         virtual const char *GetMake() const = 0;
+--- a/src/Backends/WaylandBackend.cpp
++++ b/src/Backends/WaylandBackend.cpp
+@@ -58,6 +58,7 @@
+ 
+ extern gamescope::ConVar<bool> cv_composite_force;
+ extern bool g_bColorSliderInUse;
++extern bool color_mgmt_changes_sdr_frames();
+ extern bool fadingOut;
+ extern std::string g_reshade_effect;
+ 
+@@ -448,6 +449,7 @@
+             bool bHDR10,
+             displaycolorimetry_t *displayColorimetry, EOTF *displayEOTF,
+             displaycolorimetry_t *outputEncodingColorimetry, EOTF *outputEncodingEOTF ) const override;
++        virtual bool ShowsSDRFramesUnconverted() const override { return true; }
+ 
+         virtual const char *GetName() const override
+         {
+@@ -1231,6 +1233,7 @@
+             bNeedsFullComposite |= pFrameInfo->blurLayer0;
+             bNeedsFullComposite |= bNeedsCompositeFromFilter;
+             bNeedsFullComposite |= g_bColorSliderInUse;
++            bNeedsFullComposite |= color_mgmt_changes_sdr_frames();
+             bNeedsFullComposite |= pFrameInfo->bFadingOut;
+             bNeedsFullComposite |= !g_reshade_effect.empty();
+ 
+@@ -1384,9 +1387,8 @@
+         }
+         else
+         {
+-            // We always use default 'perceptual' intent, so
+-            // this should be correct for SDR content.
+-            *outputEncodingColorimetry = m_DisplayColorimetry;
++            *displayColorimetry = displaycolorimetry_709;
++            *outputEncodingColorimetry = displaycolorimetry_709;
+             *outputEncodingEOTF = EOTF_Gamma22;
+         }
+     }
+--- a/src/steamcompmgr.cpp
++++ b/src/steamcompmgr.cpp
+@@ -88,6 +88,7 @@
+ #include "steamcompmgr.hpp"
+ #include "focus_placement.h"
+ #include "screen_fit.h"
++#include "unconverted_frames.h"
+ #include "mangoapp_config.h"
+ #include "vblankmanager.hpp"
+ #include "log.hpp"
+@@ -594,6 +595,8 @@
+ 
+ static CBacklightWatcher g_BacklightWatcher;
+ 
++static float g_flSDRGamutWideness = -1.0f;
++
+ static void
+ update_color_mgmt()
+ {
+@@ -605,6 +608,12 @@
+ 		&g_ColorMgmt.pending.displayColorimetry, &g_ColorMgmt.pending.displayEOTF,
+ 		&g_ColorMgmt.pending.outputEncodingColorimetry, &g_ColorMgmt.pending.outputEncodingEOTF );
+ 
++	const bool bSDRFramesUnconverted = g_ColorMgmt.pending.outputEncodingEOTF == EOTF_Gamma22 &&
++		GetBackend()->GetCurrentConnector()->ShowsSDRFramesUnconverted();
++	g_ColorMgmt.pending.sdrGamutWideness = bSDRFramesUnconverted
++		? gamut_wideness_past_neutral( g_flSDRGamutWideness )
++		: g_flSDRGamutWideness;
++
+ 	g_ColorMgmt.pending.flInternalDisplayBrightness =
+ 		GetBackend()->GetCurrentConnector()->GetHDRInfo().uMaxContentLightLevel;
+ 
+@@ -672,10 +681,10 @@
+ 
+ bool set_color_sdr_gamut_wideness( float flVal )
+ {
+-	if ( g_ColorMgmt.pending.sdrGamutWideness == flVal )
++	if ( g_flSDRGamutWideness == flVal )
+ 		return false;
+ 
+-	g_ColorMgmt.pending.sdrGamutWideness = flVal;
++	g_flSDRGamutWideness = flVal;
+ 
+ 	return g_ColorMgmt.pending.enabled;
+ }
+@@ -928,6 +937,23 @@
+ 
+ bool g_bColorSliderInUse = false;
+ 
++bool color_mgmt_changes_sdr_frames()
++{
++	const gamescope_color_mgmt_t &mgmt = g_ColorMgmt.current;
++	if ( !mgmt.enabled || mgmt.outputEncodingEOTF != EOTF_Gamma22 )
++		return false;
++
++	const std::shared_ptr<lut3d_t> pLook = g_ColorMgmtLooks[ EOTF_Gamma22 ];
++
++	colour_changes_t changes;
++	changes.flGamutWideness = mgmt.sdrGamutWideness;
++	changes.flNightModeTint = mgmt.nightmode.amount * mgmt.nightmode.saturation;
++	changes.bVirtualWhite = mgmt.outputVirtualWhite.x > 0.01f && mgmt.outputVirtualWhite.y > 0.01f;
++	changes.bLook = pLook && pLook->lutEdgeSize > 0;
++	changes.bLutOverride = g_ColorMgmtLutsOverride[ EOTF_Gamma22 ].HasLuts();
++	return colours_change( changes );
++}
++
+ template< typename T >
+ constexpr const T& clamp( const T& x, const T& min, const T& max )
+ {
+@@ -10713,7 +10739,7 @@
+ 				} else if (strcmp(opt_name, "hdr-itm-enabled") == 0 || strcmp(opt_name, "hdr-itm-enable") == 0) {
+ 					g_bHDRItmEnable = true;
+ 				} else if (strcmp(opt_name, "sdr-gamut-wideness") == 0) {
+-					g_ColorMgmt.pending.sdrGamutWideness = atof(optarg);
++					g_flSDRGamutWideness = atof(optarg);
+ 				} else if (strcmp(opt_name, "hdr-sdr-content-nits") == 0) {
+ 					g_ColorMgmt.pending.flSDROnHDRBrightness = atof(optarg);
+ 				} else if (strcmp(opt_name, "hdr-itm-sdr-nits") == 0) {
+--- /dev/null
++++ b/src/unconverted_frames.h
+@@ -0,0 +1,24 @@
++#pragma once
++
++static inline float gamut_wideness_past_neutral( float flWideness )
++{
++	return flWideness > 0.5f ? 2.0f * flWideness - 1.0f : 0.0f;
++}
++
++struct colour_changes_t
++{
++	float flGamutWideness = 0.0f;
++	float flNightModeTint = 0.0f;
++	bool bVirtualWhite = false;
++	bool bLook = false;
++	bool bLutOverride = false;
++};
++
++static inline bool colours_change( const colour_changes_t &changes )
++{
++	return changes.flGamutWideness > 0.0f ||
++		changes.flNightModeTint > 0.0f ||
++		changes.bVirtualWhite ||
++		changes.bLook ||
++		changes.bLutOverride;
++}
