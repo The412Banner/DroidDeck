@@ -646,6 +646,73 @@ nap() {
   [ -n "${dd_nap_fd:-}" ] || exec {dd_nap_fd}<> <(:)
   read -r -t "$1" -u "$dd_nap_fd" _ 2>/dev/null || :
 }
+# Moves what process $1 has in swap to storage, at most 1 GB.
+move_game_memory() (
+  # One stop shows as one late frame at most. Each reads the memory map of the game, so short ones move next to nothing.
+  # From here "maps" is that of this process only, also when another one gets its number.
+  cd "/proc/$1/" || exit 0
+  _left=1024 _moved='moved ([0-9]+) MB'
+  for _n in 1 2 3 4 5 6 7 8; do
+    [ ! -e /tmp/.dd-zram.store.end ] && [ "$_left" -gt 0 ] && [ -e maps ] || break
+    _p=$(/usr/local/bin/ddspill "$1" /var/tmp "$_left" 20 2>&1) || :
+    step "memory: game process $1 to storage: ${_p##*$'\n'}"
+    # What an attempt moved stays moved. Its number is rounded down.
+    [[ ! $_p =~ $_moved ]] || _left=$((_left - BASH_REMATCH[1] - 1))
+    # A game short of memory has threads that wait for a page and stop late.
+    case $_p in *"stop in time"*|*"does not stop"*) nap 2 ;; *) break ;; esac
+  done
+)
+# The process of a program started without Steam that has the most in swap, 256 MB or more: a Windows program outside
+# C:\windows, or anything this session started.
+heaviest_program() {
+  local _d _p _q _n _s _name _k _v _u _most=$((256 * 1024))
+  _heavy=
+  for _d in /proc/[0-9]*; do
+    _p=${_d##*/} _name= _s=0
+    { IFS= read -r -d '' _name < "$_d/cmdline"; } 2>/dev/null || continue
+    while read -r _k _v _u; do [ "$_k" != VmSwap: ] || { _s=$_v; break; }; done 2>/dev/null < "$_d/status"
+    [ "$_s" -ge "$_most" ] || continue
+    if [[ ${_name,,} == [a-z]:[\\/]* ]]; then
+      [[ ${_name,,} != [a-z]:[\\/]windows[\\/]* ]] || continue
+    else
+      _q=$_p
+      for ((_n = 0; _n < 32 && _q > 1 && _q != dd_session_pid; _n++)); do
+        { IFS= read -r _u < "/proc/$_q/stat"; } 2>/dev/null || break
+        _u=${_u##*) }
+        _u=${_u#* }
+        _q=${_u%% *}
+      done
+      [ "$_q" = "$dd_session_pid" ] || continue
+    fi
+    _most=$_s _heavy=$_p
+  done
+  [ -n "$_heavy" ]
+}
+# As dd_heavy_store() for a game of Steam: every pass writes to flash, so at most six, a minute apart, and only while memory
+# is short.
+store_program_memory() {
+  local _from=$SECONDS _passes=0 _floor _total _available _k _v _u _heavy
+  [ -x /usr/local/bin/ddspill ] && [ "${DD_ZRAM:-0}" = 1 ] && [ "${DD_GAME_STORE:-1}" != 0 ] && [ "${DD_CLIENT_STORE:-1}" != 0 ] || return 0
+  while [ "$_passes" -lt 6 ] && kill -0 "$dd_session_pid" 2>/dev/null; do
+    nap 5
+    [ $((SECONDS - _from)) -ge 60 ] && [ ! -e /tmp/.dd-zram.hold ] || continue
+    _total=0 _available=-1
+    while read -r _k _v _u; do
+      case $_k in MemTotal:) _total=$_v ;; MemAvailable:) _available=$_v; break ;; esac
+    done 2>/dev/null < /proc/meminfo
+    _floor=$((_total / 8))
+    [ "$_floor" -ge $((640 * 1024)) ] || _floor=$((640 * 1024))
+    [ "$_floor" -le $((2048 * 1024)) ] || _floor=$((2048 * 1024))
+    [ "$_available" -ge 0 ] && [ "$_available" -lt "$_floor" ] || continue
+    if heaviest_program; then
+      _passes=$((_passes + 1))
+      step "memory: available $((_available / 1024)) MB: moving process $_heavy to storage"
+      rm -f /tmp/.dd-zram.store.end
+      move_game_memory "$_heavy"
+    fi
+    _from=$SECONDS
+  done
+}
 # Which program a driver error came from: Mesa's lines ("radv/amdgpu: The CS has been rejected",
 # "ZINK: vkQueueWaitIdle failed") carry no process name. For the first three minutes of an open
 # driver pair's session, every process that appears goes into processes.txt with the session log's
@@ -1138,6 +1205,7 @@ case $mode in
       esac
     fi
     start_trainers
+    dd_job store_program_memory
     case ${target,,} in
       *.appimage)
         run_program /usr/local/bin/droiddeck-appimage-exec "$target" "$@"
@@ -1917,21 +1985,7 @@ case $mode in
           _dd_heavy_passes=$((_dd_heavy_passes + 1))
           step "memory: available $((_dd_available / 1024)) MB, game process $_heavy has $((_most / 1024)) MB in swap: moving it to storage"
           rm -f /tmp/.dd-zram.store.end
-          (
-            # One stop shows as one late frame at most. Each reads the memory map of the game, so short ones move next to nothing.
-            # From here "maps" is that of this process only, also when another one gets its number.
-            cd "/proc/$_heavy/" || exit 0
-            _left=1024 _moved='moved ([0-9]+) MB'
-            for _n in 1 2 3 4 5 6 7 8; do
-              [ ! -e /tmp/.dd-zram.store.end ] && [ "$_left" -gt 0 ] && [ -e maps ] || break
-              _p=$(/usr/local/bin/ddspill "$_heavy" /var/tmp "$_left" 20 2>&1) || :
-              step "memory: game process $_heavy to storage: ${_p##*$'\n'}"
-              # What an attempt moved stays moved. Its number is rounded down.
-              [[ ! $_p =~ $_moved ]] || _left=$((_left - BASH_REMATCH[1] - 1))
-              # A game short of memory has threads that wait for a page and stop late.
-              case $_p in *"stop in time"*|*"does not stop"*) nap 2 ;; *) break ;; esac
-            done
-          ) &
+          move_game_memory "$_heavy" &
           _dd_heavy_pid=$!
         }
         # Writes the web helpers' memory to storage while a game is in front, and holds them until the resume count changes:

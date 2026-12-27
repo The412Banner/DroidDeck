@@ -15,6 +15,12 @@ def function_source(name):
     return source[start:end + len('\n        }')]
 
 
+def top_function(name, end='}'):
+    source = SCRIPT.read_text()
+    start = source.index('\n%s() ' % name) + 1
+    return source[start:source.index('\n%s\n' % end, start) + len(end) + 2]
+
+
 def run_bash(script, env=None):
     return subprocess.run(['bash', '-c', script], capture_output=True, text=True, timeout=10, env=env)
 
@@ -277,7 +283,7 @@ available=4000 apps=" 413150" swap=64
     def store(self, body, tool=MOVE, mode=0o755, helpers=(10, 12), zygotes=(), others=()):
         functions = '\n'.join(function_source(name) for name in (
             'dd_memory_need', 'dd_memory_relieve', 'dd_memory_note', 'dd_client_readback', 'dd_memory_scan_due', 'dd_memory_tick',
-            'dd_largest_first', 'dd_trim_group', 'dd_store_strained', 'dd_store_end', 'dd_front_known', 'dd_of_front', 'dd_store_list', 'dd_client_store', 'dd_heavy_store'))
+            'dd_largest_first', 'dd_trim_group', 'dd_store_strained', 'dd_store_end', 'dd_front_known', 'dd_of_front', 'dd_store_list', 'dd_client_store', 'dd_heavy_store')) + '\n' + top_function('move_game_memory', ')')
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for pid, name in {10: 'steam', 11: 'steam', 12: 'steam', 20: 'services.exe', 21: 'Game.exe', 22: 'gamescope-wl'}.items():
@@ -296,7 +302,7 @@ available=4000 apps=" 413150" swap=64
             (root / 'proc/21/maps').write_text('7f00 r-xp /g/Game.exe' + chr(10))
             script = (functions + self.TICK + self.STORE + body).replace('/tmp/.dd-zram', tmp + '/ctl')
             script = script.replace('/tmp/.dd-clock-shift', tmp + '/shift')
-            script = script.replace('/usr/local/bin/ddspill', tmp + '/ddspill').replace('/proc/$_p/comm', tmp + '/proc/$_p/comm').replace('/proc/$_q/', tmp + '/proc/$_q/').replace('/proc/$_p/cmdline', tmp + '/proc/$_p/cmdline').replace('/proc/$_heavy/', tmp + '/proc/$_heavy/')
+            script = script.replace('/usr/local/bin/ddspill', tmp + '/ddspill').replace('/proc/$_p/comm', tmp + '/proc/$_p/comm').replace('/proc/$_q/', tmp + '/proc/$_q/').replace('/proc/$_p/cmdline', tmp + '/proc/$_p/cmdline').replace('/proc/$1/', tmp + '/proc/$1/')
             result = run_bash((f'NOW=0 ROOT={tmp}\nset -u\n' + STATE + script).replace('SECONDS', 'NOW'))
             self.assertEqual((0, ''), (result.returncode, result.stderr))
             return (root / 'log').read_text().splitlines()
@@ -414,6 +420,48 @@ available=4000 apps=" 413150" swap=64
         # All attempts of one move share its limit.
         self.assertEqual(['move:60 21 /var/tmp %d 20' % left for left in (1024, 623, 222)],
                          self.heavy('run 0 100' + chr(10), tool=late % 'moved 400 MB in 2 stops'))
+
+    # A program started without Steam: 21 is the game, 23 a Windows service, 24 what this session started, 25 the app.
+    PROGRAMS = {21: ('S:/g/Game.exe', 300, 1), 23: ('C:/windows/system32/services.exe', 900, 1), 24: ('/opt/game', 100, 50),
+                25: ('com.droiddeck.launcher', 900, 1), 50: ('/bin/bash', 0, 1)}
+
+    def program(self, body, tool=MOVE, available=800, programs=PROGRAMS):
+        nl = chr(10)
+        functions = nl.join((top_function('move_game_memory', ')'), top_function('heaviest_program'), top_function('store_program_memory')))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for pid, (name, swap, parent) in programs.items():
+                folder = root / 'proc' / str(pid)
+                folder.mkdir(parents=True)
+                (folder / 'cmdline').write_bytes(name.encode() + bytes(1))
+                (folder / 'status').write_text('Name: x%sVmSwap: %d kB%s' % (nl, swap * 1024, nl))
+                (folder / 'stat').write_text('%d (a b) S %d 1 1%s' % (pid, parent, nl))
+                (folder / 'maps').write_text('7f00' + nl)
+            (root / 'proc/meminfo').write_text(nl.join(('MemTotal: %d kB' % (7168 * 1024), 'MemFree: 1 kB', 'MemAvailable: %d kB' % (available * 1024), '')))
+            (root / 'ddspill').write_text(tool)
+            (root / 'ddspill').chmod(0o755)
+            (root / 'log').touch()
+            fakes = ('export NOW=0 ROOT=%s; dd_session_pid=50 DD_ZRAM=1 end=400; step() { :; }; nap() { NOW=$((NOW + $1)); }; '
+                     'kill() { [ "$NOW" -lt "$end" ]; }; set -u' % tmp) + nl
+            script = (functions + nl + fakes + body + nl + 'store_program_memory' + nl).replace('/tmp/.dd-zram', tmp + '/ctl')
+            script = script.replace('/usr/local/bin/ddspill', tmp + '/ddspill').replace('/proc/', tmp + '/proc/')
+            result = run_bash(script.replace('SECONDS', 'NOW'))
+            self.assertEqual((0, ''), (result.returncode, result.stderr))
+            return (root / 'log').read_text().splitlines()
+
+    def test_a_program_without_steam_goes_to_storage_while_memory_is_short(self):
+        self.assertEqual(['move:%d %s' % (at, self.HEAVY) for at in (60, 120, 180, 240, 300, 360)], self.program('end=1000'))
+        self.assertEqual([], self.program('', available=896))
+        for off in ('DD_ZRAM=0', 'DD_GAME_STORE=0', 'DD_CLIENT_STORE=0', ': > /tmp/.dd-zram.hold'):
+            with self.subTest(off=off):
+                self.assertEqual([], self.program(off))
+
+    def test_only_the_program_itself_goes_to_storage(self):
+        small = {**self.PROGRAMS, 21: ('S:/g/Game.exe', 255, 1)}
+        self.assertEqual([], self.program('', programs=small))
+        # A Linux program counts when this session started it.
+        self.assertEqual('move:60 24 /var/tmp 1024 20', self.program('', programs={**small, 24: ('/opt/game', 256, 50)})[0])
+        self.assertEqual([], self.program('', programs={**small, 24: ('/opt/game', 256, 1)}))
 
     def test_leaving_the_game_ends_its_move(self):
         slow = self.MOVE + 'for _ in $(seq 500); do [ ! -e "$ROOT/ctl.store.end" ] || { echo ended >> "$ROOT/log"; exit 0; }; sleep 0.01; done' + chr(10)
