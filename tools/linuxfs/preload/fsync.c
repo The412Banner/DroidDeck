@@ -5,6 +5,7 @@
 #include <linux/futex.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -26,7 +27,7 @@
 #define FS_NOKEY 0xffffffffu
 #define FS_SIZE32 2u
 #define FS_PRIVATE 128u
-#define FS_MAGIC 0x434e595346444444ull
+#define FS_MAGIC 0x324e595346444444ull
 #define FS_SWEEP_NS 1000000000ull
 #define FS_POLL_NS 500000l
 #define FS_NAP_MIN 10000000ull
@@ -54,7 +55,7 @@ struct fs_slot {
 struct fs_head {
   uint64_t magic;
   uint32_t sweeper;
-  uint32_t pad;
+  uint32_t used_words;
   uint64_t sweep_at;
   uint64_t used[FS_WORDS];
 };
@@ -64,6 +65,7 @@ struct fs_head {
 #define FS_REGION (FS_SLOT_OFF + (size_t)FS_SLOTS * sizeof(struct fs_slot))
 
 _Static_assert(sizeof(struct fs_head) <= FS_HEAD_SIZE, "fsync registry head");
+_Static_assert(offsetof(struct fs_head, used) == 24, "fsync registry used bitmap offset");
 
 struct fs_range {
   uintptr_t lo;
@@ -291,6 +293,10 @@ static int32_t fs_alloc(void) {
         if (__atomic_compare_exchange_n(&h->used[w], &u, u | (1ull << b), 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
           uint32_t s = w * 64 + b;
           struct fs_slot *sl = fs_slot(s);
+          uint32_t words = __atomic_load_n(&h->used_words, __ATOMIC_RELAXED);
+          while (words <= w &&
+                 !__atomic_compare_exchange_n(&h->used_words, &words, w + 1, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+          }
           __atomic_store_n(&sl->count, 0, __ATOMIC_RELAXED);
           __atomic_store_n(&sl->owner, fs_owner(), __ATOMIC_RELEASE);
           return (int32_t)s;
@@ -380,6 +386,12 @@ static int fs_changed(const struct fs_waitv *v, uint32_t n) {
   return -1;
 }
 
+static int fs_changed_early(const struct fs_waitv *v, uint32_t n) {
+  for (uint32_t i = 0; i < n; i++)
+    if (__atomic_load_n((uint32_t *)(uintptr_t)v[i].uaddr, __ATOMIC_ACQUIRE) != (uint32_t)v[i].val) return (int)i;
+  return -1;
+}
+
 static int fs_past(const struct timespec *ts, int clk) {
   struct timespec now;
   if (!ts) return 0;
@@ -431,6 +443,13 @@ static long fs_waitv(const struct fs_waitv *v, uint32_t n, uint32_t flags, const
       errno = EINVAL;
       return -1;
     }
+  }
+  if (fs_changed_early(v, n) >= 0) {
+    fs_nap_ns = 0;
+    errno = EAGAIN;
+    return -1;
+  }
+  for (uint32_t i = 0; i < n; i++) {
     if ((v[i].flags & FS_PRIVATE) || !fs_key_of(v[i].uaddr, &keys[i])) keys[i] = FS_NOKEY;
   }
   if (!fs_reg || (s = fs_take(&temp)) < 0) return fs_poll(v, n, ts, clk);
@@ -446,16 +465,29 @@ static long fs_waitv(const struct fs_waitv *v, uint32_t n, uint32_t flags, const
     __atomic_or_fetch(&b->bits[s >> 6], bit, __ATOMIC_SEQ_CST);
   }
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
-  if (fs_changed(v, n) >= 0) err = EAGAIN;
-  nap = fs_nap_ns && fs_nap_n == n && fs_nap_key == keys[0] ? fs_nap_ns * 2 : FS_NAP_MIN;
-  if (nap > FS_NAP_MAX) nap = FS_NAP_MAX;
-  if (!ts || fs_ts_ns(ts) > fs_clock_ns(clk) + nap) {
-    uint64_t at = fs_clock_ns(CLOCK_MONOTONIC) + nap;
-    nap_ts.tv_sec = (time_t)(at / 1000000000ull);
-    nap_ts.tv_nsec = (long)(at % 1000000000ull);
-    until = &nap_ts;
-    wclk = CLOCK_MONOTONIC;
-    napping = 1;
+  if (fs_changed(v, n) >= 0) {
+    err = EAGAIN;
+  } else {
+    nap = fs_nap_ns && fs_nap_n == n && fs_nap_key == keys[0] ? fs_nap_ns * 2 : FS_NAP_MIN;
+    if (nap > FS_NAP_MAX) nap = FS_NAP_MAX;
+    if (!ts) {
+      uint64_t at = fs_clock_ns(CLOCK_MONOTONIC) + nap;
+      nap_ts.tv_sec = (time_t)(at / 1000000000ull);
+      nap_ts.tv_nsec = (long)(at % 1000000000ull);
+      until = &nap_ts;
+      wclk = CLOCK_MONOTONIC;
+      napping = 1;
+    } else {
+      uint64_t now = fs_clock_ns(clk);
+      if (fs_ts_ns(ts) > now + nap) {
+        uint64_t at = (clk == CLOCK_MONOTONIC ? now : fs_clock_ns(CLOCK_MONOTONIC)) + nap;
+        nap_ts.tv_sec = (time_t)(at / 1000000000ull);
+        nap_ts.tv_nsec = (long)(at % 1000000000ull);
+        until = &nap_ts;
+        wclk = CLOCK_MONOTONIC;
+        napping = 1;
+      }
+    }
   }
   op = FUTEX_WAIT_BITSET | (until && wclk == CLOCK_REALTIME ? FUTEX_CLOCK_REALTIME : 0);
   while (!err && !__atomic_load_n(&sl->futex, __ATOMIC_ACQUIRE)) {
@@ -484,12 +516,20 @@ static long fs_waitv(const struct fs_waitv *v, uint32_t n, uint32_t flags, const
 }
 
 static long fs_wake(uint32_t key, int n) {
+  struct fs_head *h = fs_head();
   struct fs_bucket *b = fs_bucket(key);
+  uint32_t words = FS_WORDS;
   long woken = 0;
-  __atomic_thread_fence(__ATOMIC_SEQ_CST);
   if (n <= 0) return 0;
-  for (uint32_t w = 0; w < FS_WORDS; w++) {
-    uint64_t bits = __atomic_load_n(&b->bits[w], __ATOMIC_SEQ_CST);
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  if (__atomic_load_n(&h->magic, __ATOMIC_ACQUIRE) == FS_MAGIC) {
+    words = __atomic_load_n(&h->used_words, __ATOMIC_ACQUIRE);
+    if (words > FS_WORDS) words = FS_WORDS;
+  }
+  for (uint32_t w = 0; w < words; w++) {
+    uint64_t bits = __atomic_load_n(&b->bits[w], __ATOMIC_RELAXED);
+    if (!bits) continue;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
     while (bits) {
       uint32_t s = w * 64 + (uint32_t)__builtin_ctzll(bits), c;
       struct fs_slot *sl = fs_slot(s);
