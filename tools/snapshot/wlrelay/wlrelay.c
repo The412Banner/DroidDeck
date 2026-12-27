@@ -120,7 +120,7 @@ struct side {
   size_t inlen, incap;
   int infds[256];
   int ninfds;
-  struct chunk *out, *out_tail;
+  struct chunk *out, *out_tail, *spare;
   int dead;
 };
 
@@ -355,7 +355,12 @@ static int parse(const struct wlp_msg *m, const uint32_t *w, size_t nwords, stru
 static void side_queue(struct side *sd, const uint32_t *words, size_t nwords, const int *fds, int nfds) {
   struct chunk *c = sd->out_tail;
   if (!c || c->nfds + nfds > MAX_FDS_OUT || c->len > 65536 || c->off) {
-    c = xcalloc(1, sizeof(*c));
+    if (sd->spare) {
+      c = sd->spare;
+      sd->spare = NULL;
+    } else {
+      c = xcalloc(1, sizeof(*c));
+    }
     if (sd->out_tail) sd->out_tail->next = c;
     else sd->out = c;
     sd->out_tail = c;
@@ -396,8 +401,15 @@ static int side_flush(struct side *sd) {
     if (c->off < c->len) return 1;
     sd->out = c->next;
     if (!sd->out) sd->out_tail = NULL;
-    free(c->data);
-    free(c);
+    if (!sd->spare && c->cap <= 65536) {
+      c->next = NULL;
+      c->len = c->off = 0;
+      c->nfds = 0;
+      sd->spare = c;
+    } else {
+      free(c->data);
+      free(c);
+    }
   }
   return 0;
 }
@@ -412,6 +424,11 @@ static void side_drop_output(struct side *sd) {
     free(c);
   }
   sd->out_tail = NULL;
+  if (sd->spare) {
+    free(sd->spare->data);
+    free(sd->spare);
+    sd->spare = NULL;
+  }
 }
 
 // Reads what is there. Returns -1 at end of file or on an error.
@@ -575,6 +592,35 @@ static int64_t clock_shift_ns(void) {
 
 static const struct wlp_iface *iface_wl_display, *iface_wl_registry, *iface_wl_callback, *iface_wl_surface, *iface_wl_buffer,
     *iface_feedback, *iface_wl_keyboard, *iface_wl_pointer, *iface_wl_region;
+static int op_surface_attach = -1, op_surface_commit = -1, op_buffer_release = -1,
+           op_feedback_presented = -1, op_registry_global = -1, op_registry_global_remove = -1;
+
+static int op_of(const struct wlp_iface *iface, int is_event, const char *name) {
+  if (!iface) return -1;
+  int count = is_event ? iface->nev : iface->nreq;
+  const struct wlp_msg *msgs = is_event ? iface->ev : iface->req;
+  for (int i = 0; i < count; i++)
+    if (msgs[i].name && !strcmp(msgs[i].name, name)) return i;
+  return -1;
+}
+
+static void wlrelay_init_ifaces(void) {
+  iface_wl_display = wlp_find("wl_display");
+  iface_wl_registry = wlp_find("wl_registry");
+  iface_wl_callback = wlp_find("wl_callback");
+  iface_wl_surface = wlp_find("wl_surface");
+  iface_wl_buffer = wlp_find("wl_buffer");
+  iface_feedback = wlp_find("wp_presentation_feedback");
+  iface_wl_keyboard = wlp_find("wl_keyboard");
+  iface_wl_pointer = wlp_find("wl_pointer");
+  iface_wl_region = wlp_find("wl_region");
+  op_surface_attach = op_of(iface_wl_surface, 0, "attach");
+  op_surface_commit = op_of(iface_wl_surface, 0, "commit");
+  op_buffer_release = op_of(iface_wl_buffer, 1, "release");
+  op_feedback_presented = op_of(iface_feedback, 1, "presented");
+  op_registry_global = op_of(iface_wl_registry, 1, "global");
+  op_registry_global_remove = op_of(iface_wl_registry, 1, "global_remove");
+}
 
 static void client_destroyed(struct conn *k, struct obj *o) {
   o->alive = 0;
@@ -589,7 +635,7 @@ static void client_destroyed(struct conn *k, struct obj *o) {
 static void queue_client(struct conn *k, uint32_t *w, size_t nwords, int *fds, int nfds);
 
 // One request from the client: keeps what a replay needs and passes it on.
-static void on_request(struct conn *k, uint32_t *w, size_t nwords, int *fds, int nfds) {
+static void on_request(struct conn *k, uint32_t *w, size_t nwords, int *fds, int nfds, const struct parsed *pre) {
   uint32_t id = w[0], opcode = w[1] & 0xffff;
   struct obj *o = obj_get(k, id);
   if (!o || !o->iface || opcode >= (uint32_t)o->iface->nreq) {
@@ -598,24 +644,29 @@ static void on_request(struct conn *k, uint32_t *w, size_t nwords, int *fds, int
     return;
   }
   const struct wlp_msg *m = &o->iface->req[opcode];
-  struct parsed p;
-  if (parse(m, w, nwords, &p) != 0) {
-    say("malformed %s.%s", o->iface->name, m->name);
-    side_queue(&k->s, w, nwords, fds, nfds);
-    return;
+  struct parsed local_p;
+  const struct parsed *p = pre;
+  if (!p) {
+    if (parse(m, w, nwords, &local_p) != 0) {
+      say("malformed %s.%s", o->iface->name, m->name);
+      side_queue(&k->s, w, nwords, fds, nfds);
+      return;
+    }
+    p = &local_p;
   }
   // kept before a destructor below may free o
   const struct wlp_iface *oiface = o->iface;
   const char *iface_name = oiface->name;
-  uint32_t attached = o->iface == iface_wl_surface && !strcmp(m->name, "attach") ? w[2] : 0;
+  int is_attach = oiface == iface_wl_surface && (int)opcode == op_surface_attach;
+  uint32_t attached = is_attach ? w[2] : 0;
   struct obj *made = NULL;
-  if (p.new_id) {
-    const struct wlp_iface *ni = p.new_iface ? wlp_find(p.new_iface) : NULL;
-    made = obj_new(k, p.new_id, ni, p.new_version ? p.new_version : o->version, o);
+  if (p->new_id) {
+    const struct wlp_iface *ni = p->new_iface ? wlp_find(p->new_iface) : NULL;
+    made = obj_new(k, p->new_id, ni, p->new_version ? p->new_version : o->version, o);
     if (m->policy == 'T') made->pending = 1;
   }
-  if (o->iface == iface_wl_surface && !strcmp(m->name, "attach")) o->attached = w[2];
-  if (o->iface == iface_wl_surface && !strcmp(m->name, "commit") && o->attached) {
+  if (is_attach) o->attached = w[2];
+  else if (oiface == iface_wl_surface && (int)opcode == op_surface_commit && o->attached) {
     struct obj *b = obj_get(k, o->attached);
     if (b && b->alive) b->busy = 1;
   }
@@ -629,22 +680,37 @@ static void on_request(struct conn *k, uint32_t *w, size_t nwords, int *fds, int
         // Not replayed, but it still counts against its parent until the server answers.
         made->parent = NULL;
         o->deps--;
-        made->frame = o->iface == iface_wl_surface;
+        made->frame = oiface == iface_wl_surface;
       }
       break;
     case 's': {
-      uint32_t key = p.first_obj;
+      uint32_t key = p->first_obj;
+      struct obj *region = key ? obj_get(k, key) : NULL;
+      if (region && (!region->alive || region->iface != iface_wl_region)) region = NULL;
+      struct rec *existing = NULL;
       for (struct rec *r = o->recs; r; r = r->onext)
         if (r->opcode == opcode && r->key == key && r->policy == 's') {
-          rec_unlink(k, r);
+          existing = r;
           break;
         }
+      if (existing && !nfds && existing->nfds == 0 && existing->nwords == nwords && existing->held == region) {
+        memcpy(existing->words, w, nwords * 4);
+        if (existing->next != &k->head) {
+          existing->prev->next = existing->next;
+          existing->next->prev = existing->prev;
+          existing->prev = k->head.prev;
+          existing->next = &k->head;
+          k->head.prev->next = existing;
+          k->head.prev = existing;
+        }
+        break;
+      }
+      if (existing) rec_unlink(k, existing);
       struct rec *r = rec_add(k, o, (uint16_t)opcode, 's', w, nwords, fds, nfds);
       r->key = key;
       // The compositor copies a region when it is set (wl_surface.set_input_region): one destroyed
       // before the commit still has to be there when this is replayed.
-      struct obj *region = key ? obj_get(k, key) : NULL;
-      if (region && region->alive && region->iface == iface_wl_region) {
+      if (region) {
         r->held = region;
         region->deps++;
       }
@@ -667,9 +733,9 @@ static void on_request(struct conn *k, uint32_t *w, size_t nwords, int *fds, int
     // nobody made again) takes nothing there: the client is answered as if the compositor had let it go.
     uint32_t target = w[0];
     int known = (w[0] = up_of(k, w[0])) != 0;
-    for (int i = 0; i < p.nobj; i++) {
-      uint32_t a = w[p.obj_at[i]];
-      if (a && !(w[p.obj_at[i]] = up_of(k, a)) && !p.obj_null[i]) known = 0;
+    for (int i = 0; i < p->nobj; i++) {
+      uint32_t a = w[p->obj_at[i]];
+      if (a && !(w[p->obj_at[i]] = up_of(k, a)) && !p->obj_null[i]) known = 0;
     }
     if (!known) {
       static int dropped;
@@ -688,11 +754,11 @@ static void on_request(struct conn *k, uint32_t *w, size_t nwords, int *fds, int
       }
       return;
     }
-    if (p.new_id && p.new_id < SERVER_ID_START) w[p.new_at] = up_alloc(k, p.new_id);
-    if (oiface == iface_wl_registry && p.new_id) {
+    if (p->new_id && p->new_id < SERVER_ID_START) w[p->new_at] = up_alloc(k, p->new_id);
+    if (oiface == iface_wl_registry && p->new_id) {
       for (int i = 0; i < o->nglobs; i++)
-        if (o->globs[i].cname == w[p.name_at]) {
-          w[p.name_at] = o->globs[i].sname;
+        if (o->globs[i].cname == w[p->name_at]) {
+          w[p->name_at] = o->globs[i].sname;
           break;
         }
     }
@@ -728,7 +794,7 @@ static void queue_client(struct conn *k, uint32_t *w, size_t nwords, int *fds, i
   side_queue(&k->c, w, nwords, fds, nfds);
 }
 
-static void on_event(struct conn *k, uint32_t *w, size_t nwords, int *fds, int nfds) {
+static void on_event(struct conn *k, uint32_t *w, size_t nwords, int *fds, int nfds, const struct parsed *pre) {
   uint32_t id = cl_of(k, w[0]), opcode = w[1] & 0xffff;
   if (!id) return;  // for one of the relay's own objects
   w[0] = id;
@@ -768,16 +834,18 @@ static void on_event(struct conn *k, uint32_t *w, size_t nwords, int *fds, int n
     return;
   }
   const struct wlp_msg *m = &o->iface->ev[opcode];
-  struct parsed p;
-  if (parse(m, w, nwords, &p) == 0) {
-    if (p.new_id) {
-      uint32_t cid = map_server_new(k, p.new_id);
-      w[p.new_at] = cid;
-      obj_new(k, cid, p.new_iface ? wlp_find(p.new_iface) : NULL, o->version, NULL);
+  struct parsed local_p;
+  const struct parsed *p = pre;
+  if (!p && parse(m, w, nwords, &local_p) == 0) p = &local_p;
+  if (p) {
+    if (p->new_id) {
+      uint32_t cid = map_server_new(k, p->new_id);
+      w[p->new_at] = cid;
+      obj_new(k, cid, p->new_iface ? wlp_find(p->new_iface) : NULL, o->version, NULL);
     }
-    for (int i = 0; i < p.nobj; i++) w[p.obj_at[i]] = cl_of(k, w[p.obj_at[i]]);
+    for (int i = 0; i < p->nobj; i++) w[p->obj_at[i]] = cl_of(k, w[p->obj_at[i]]);
     if (o->iface == iface_wl_callback || o->iface == iface_feedback) o->pending = 0;
-    if (o->iface == iface_feedback && !strcmp(m->name, "presented") && nwords >= 5) {
+    if (o->iface == iface_feedback && (int)opcode == op_feedback_presented && nwords >= 5) {
       // The compositor's time, onto the clock a restored session keeps (see clock_shift_ns).
       int64_t at = (((int64_t)w[2] << 32) | w[3]) * 1000000000LL + w[4] + clock_shift_ns();
       if (at < 0) at = 0;
@@ -786,8 +854,8 @@ static void on_event(struct conn *k, uint32_t *w, size_t nwords, int *fds, int n
       w[4] = (uint32_t)(at % 1000000000LL);
     }
     if (o->iface == iface_wl_callback && o->frame && nwords >= 3) w[2] += (uint32_t)(clock_shift_ns() / 1000000LL);
-    if (o->iface == iface_wl_buffer && !strcmp(m->name, "release")) o->busy = 0;
-    if (o->iface == iface_wl_registry && !strcmp(m->name, "global")) {
+    if (o->iface == iface_wl_buffer && (int)opcode == op_buffer_release) o->busy = 0;
+    if (o->iface == iface_wl_registry && (int)opcode == op_registry_global) {
       // a global without a message table would carry descriptors the relay cannot count: never offered
       if (!wlp_find((const char *)&w[4])) {
         say("not offering %s: no table for it", (const char *)&w[4]);
@@ -797,7 +865,7 @@ static void on_event(struct conn *k, uint32_t *w, size_t nwords, int *fds, int n
       if (!g) g = glob_add(o, k->generation > 1 ? glob_fresh_cname(o) : w[2], w[2], (const char *)&w[4]);
       w[2] = g->cname;
     }
-    if (o->iface == iface_wl_registry && !strcmp(m->name, "global_remove")) {
+    if (o->iface == iface_wl_registry && (int)opcode == op_registry_global_remove) {
       struct glob *g = glob_by(o, 1, w[2]);
       if (g) {
         w[2] = g->cname;
@@ -1074,7 +1142,7 @@ static int replay(struct conn *k) {
       }
   k->replaying = 0;
   for (int i = 0; i < k->nfocus; i++) {
-    on_event(k, k->focus[i], (k->focus[i][1] >> 16) / 4, NULL, 0);
+    on_event(k, k->focus[i], (k->focus[i][1] >> 16) / 4, NULL, 0, NULL);
     free(k->focus[i]);
   }
   if (k->nfocus) say("passed on %d keyboard and pointer focus events", k->nfocus);
@@ -1138,6 +1206,7 @@ static void conn_free(struct conn *k) {
 }
 
 static void dispatch(struct conn *k, struct side *from, int requests) {
+  uint32_t stack_buf[64];
   size_t at = 0;
   while (from->inlen - at >= 8) {
     uint32_t hdr[2];
@@ -1149,34 +1218,42 @@ static void dispatch(struct conn *k, struct side *from, int requests) {
       return;
     }
     if (from->inlen - at < size) break;
-    uint32_t *w = malloc(size);
+    uint32_t *w = size <= sizeof(stack_buf) ? stack_buf : malloc(size);
+    if (!w) abort();
     memcpy(w, from->in + at, size);
     // how many descriptors this message carries
-    int nf = 0;
+    int nf = 0, parsed_ok = 0;
+    struct parsed p;
     struct obj *o = obj_get(k, requests ? w[0] : cl_of(k, w[0]));
     uint32_t op = w[1] & 0xffff;
     if (o && o->iface) {
       const struct wlp_msg *m = requests ? (op < (uint32_t)o->iface->nreq ? &o->iface->req[op] : NULL)
                                          : (op < (uint32_t)o->iface->nev ? &o->iface->ev[op] : NULL);
-      struct parsed p;
-      if (m && parse(m, w, size / 4, &p) == 0) nf = p.nfds;
+      if (m && parse(m, w, size / 4, &p) == 0) {
+        parsed_ok = 1;
+        nf = p.nfds;
+      }
     }
     // its bytes can arrive before its descriptors, which a later sendmsg carries: it waits for them
     if (nf > from->ninfds) {
-      free(w);
+      if (w != stack_buf) free(w);
       break;
     }
     at += size;
     int fds[16];
-    side_take_fds(from, nf, fds);
-    if (requests) on_request(k, w, size / 4, fds, nf);
-    else on_event(k, w, size / 4, fds, nf);
+    if (nf > 0) side_take_fds(from, nf, fds);
+    if (requests) on_request(k, w, size / 4, fds, nf, parsed_ok ? &p : NULL);
+    else on_event(k, w, size / 4, fds, nf, parsed_ok ? &p : NULL);
     for (int i = 0; i < nf; i++)
       if (fds[i] >= 0) close(fds[i]);
-    free(w);
+    if (w != stack_buf) free(w);
   }
-  memmove(from->in, from->in + at, from->inlen - at);
-  from->inlen -= at;
+  if (at == from->inlen) {
+    from->inlen = 0;
+  } else if (at > 0) {
+    memmove(from->in, from->in + at, from->inlen - at);
+    from->inlen -= at;
+  }
 }
 
 static void accept_client(int ls) {
@@ -1211,15 +1288,7 @@ int main(int argc, char **argv) {
   verbose = getenv("DDWLRELAY_VERBOSE") != NULL;
   upstream_path = argc > 2 ? argv[2] : getenv("WAYLAND_DISPLAY");
   if (!upstream_path || !upstream_path[0]) upstream_path = "wayland-0";
-  iface_wl_display = wlp_find("wl_display");
-  iface_wl_registry = wlp_find("wl_registry");
-  iface_wl_callback = wlp_find("wl_callback");
-  iface_wl_surface = wlp_find("wl_surface");
-  iface_wl_buffer = wlp_find("wl_buffer");
-  iface_feedback = wlp_find("wp_presentation_feedback");
-  iface_wl_keyboard = wlp_find("wl_keyboard");
-  iface_wl_pointer = wlp_find("wl_pointer");
-  iface_wl_region = wlp_find("wl_region");
+  wlrelay_init_ifaces();
   const char *dir = getenv("XDG_RUNTIME_DIR");
   struct sockaddr_un a = {.sun_family = AF_UNIX};
   if (argv[1][0] == '/') snprintf(a.sun_path, sizeof(a.sun_path), "%s", argv[1]);

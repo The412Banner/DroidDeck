@@ -82,6 +82,7 @@ def main():
                     lst.append((m.get("name"), sig, types, pol, m.get("type") == "destructor"))
                 msgs[kind] = lst
             ifaces.append((i.get("name"), int(i.get("version", "1")), msgs))
+    ifaces.sort(key=lambda item: item[0])
     names = {n for n, _, _ in ifaces}
     # An interface without a table would carry descriptors the relay cannot count.
     unknown = sorted({t for _, _, msgs in ifaces for kind in msgs.values() for m in kind for t in m[2] if t and t not in names})
@@ -107,8 +108,14 @@ def main():
     c.append(f"const int wlp_niface = {len(ifaces)};")
     c.append("")
     c.append("const struct wlp_iface *wlp_find(const char *name) {")
-    c.append("  for (int i = 0; i < wlp_niface; i++)")
-    c.append("    if (!strcmp(wlp_ifaces[i].name, name)) return &wlp_ifaces[i];")
+    c.append("  int lo = 0, hi = wlp_niface;")
+    c.append("  while (lo < hi) {")
+    c.append("    int mid = lo + (hi - lo) / 2;")
+    c.append("    int cmp = strcmp(wlp_ifaces[mid].name, name);")
+    c.append("    if (cmp == 0) return &wlp_ifaces[mid];")
+    c.append("    if (cmp < 0) lo = mid + 1;")
+    c.append("    else hi = mid;")
+    c.append("  }")
     c.append("  return NULL;")
     c.append("}")
     with open(out, "w", newline="\n") as f:
