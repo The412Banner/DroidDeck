@@ -72,6 +72,7 @@ class SessionService : Service() {
     private var npuBridge: NpuGuestBridge? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var wifiUse: WifiUse? = null
     private var sessionPid = -1
     private val auxiliaryProcesses = HashMap<Int, Long>()
     private val auxiliaryProcessesLock = Any()
@@ -3481,17 +3482,40 @@ class SessionService : Service() {
             val allowed = DeviceSupport.lowLatencyWifiSafe()
             if (!allowed) Log.i(TAG, "wifi lock skipped: its low-latency mode resets this device")
             @Suppress("DEPRECATION")
-            if (allowed && wifiLock?.isHeld != true) {
+            if (allowed && wifiLock == null) {
                 wifiLock = wifi?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "DroidDeck:session-wifi")
                     ?.apply {
                         setReferenceCounted(false)
                         acquire()
+                        holdWhileUsed(this)
                     }
+            } else {
+                wifiUse?.restart(SystemClock.elapsedRealtime())
+                wifiLock?.takeIf { !it.isHeld }?.acquire()
             }
             Log.i(TAG, "wifi lock held=${wifiLock?.isHeld}")
         } catch (t: Throwable) {
             Log.w(TAG, "no wifi lock (${t.message}) - a backgrounded download may stall")
         }
+    }
+
+    private fun holdWhileUsed(lock: WifiManager.WifiLock) {
+        val use = WifiUse(SystemClock.elapsedRealtime()).also { wifiUse = it }
+        mainHandler.postDelayed(object : Runnable {
+            override fun run() {
+                if (wifiLock !== lock) return
+                val awake = use.stayAwake(SystemClock.elapsedRealtime(), TrafficStats.getUidRxPackets(android.os.Process.myUid()))
+                try {
+                    if (awake != lock.isHeld) {
+                        if (awake) lock.acquire() else lock.release()
+                        Log.i(TAG, "wifi lock held=$awake")
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "wifi lock", t)
+                }
+                mainHandler.postDelayed(this, WifiUse.POLL_MS)
+            }
+        }, WifiUse.POLL_MS)
     }
 
     private fun releaseLocks() {
