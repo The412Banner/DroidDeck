@@ -245,7 +245,8 @@ vfork-safe (Python's subprocess execs under `vfork`). Details that mattered:
 - One-shot programs cost a worker start (~100 ms) each, so the list names long-lived programs only
   (`xprop+-spy`: `name+prefix` matches only when an argument starts with prefix).
 - **Near the limit, a shell's children too.** Once 20 of the app's processes are counted (the hook
-  counts them in `/proc`: this uid's processes in an app process's cgroup other than that process),
+  counts them in `/proc`: this uid's processes in an app process's cgroup other than that process,
+  zombies left out),
   a child of `bash`, `sh`, `dash`, `zsh`, `ksh`, `fish`, `make` or `xargs` is handed off even when
   it is not listed. Those parents wait with `wait()`, which the hook answers; Qt's `QProcess` and
   other parents that watch a child by pidfd or `/proc` would see the forked child end at once, so
@@ -300,7 +301,8 @@ Default list: the portals, at-spi, `python3`, PipeWire, WirePlumber, Decky's Plu
 
 Wine's loader is handed off only for Wine's own programs, those whose command line starts with
 `C:\windows\` (its services, `explorer.exe`, Proton's `steam.exe`). A game, its launcher and its
-tools stay children of the Wine process that started them and are counted. Android samples a
+tools stay children of the Wine process that started them and are counted, until 20 are counted:
+from there they go to workers too, or a launcher's processes would pass the limit. Android samples a
 worker's RSS as an app process's own, and ZTE's ROM (`DefendManagerService`, on Nubia and
 Red Magic devices) SIGKILLs a non-system app's process whose last two samples, five minutes apart, are
 past a size set by the device's RAM (3.2 GB at 16 GB) while the app shows no window, foreground

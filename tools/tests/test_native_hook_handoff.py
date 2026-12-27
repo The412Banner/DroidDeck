@@ -2571,10 +2571,14 @@ class NativeHookHandoffTest(unittest.TestCase):
         self.assertEqual([], requests, out.stderr)
         self.assertEqual("1", result.get("same"), out.stdout)
 
-    def test_near_the_limit_a_game_under_wine_is_not_handed_off(self):
-        result, requests, out = self.run_wine("LikeADragonPirates.exe", pressure=0, as_shell=True)
-        self.assertEqual([], requests, out.stderr)
-        self.assertEqual("1", result.get("same"), out.stdout)
+    def test_near_the_limit_a_game_started_from_a_terminal_is_not_handed_off(self):
+        result, requests, out = self.run_wine("Game.exe", "3", pressure=0, as_shell=True, terminal=True)
+        self.assertEqual([], requests)
+
+    def test_near_the_limit_a_game_under_wine_is_handed_off(self):
+        # also one a launcher starts: its parent need not be a shell
+        result, requests, out = self.run_wine("S:\\steamapps\\common\\Game\\game.exe", pressure=0)
+        self.assertEqual(1, len(requests), out.stderr)
 
     def test_a_wait_of_another_thread_with_wnothread_does_not_take_the_program(self):
         result, requests, out = self.run_parent("nothread", "7")
