@@ -421,6 +421,13 @@ or the overrides already set `tabtip.exe` (also as `*tabtip.exe` or
 `tabtip.exe.dll`): Proton's tabtip only opens Steam's
 keyboard with `SteamDeck=1`, but it always runs UI Automation queries inside the
 focused game, which crash games that answer them (Godot 4.5 AccessKit).
+When a mod loader (`doorstop_config.ini`, `MelonLoader`, `UE4SS.dll` or an `.asi`
+plugin) sits with the game, the proxy DLL beside the executable, such as
+`winhttp.dll`, gets `=n,b`: Wine otherwise loads its own DLL and the mods never
+start. The folder of the executable that really starts and any
+`<project>/Binaries/Win64` with an executable are checked. A DLL named, or an
+override variable removed, in any of the player's settings is left alone, and
+Xbox packages are not checked.
 Slay the Spire 2's Steam Windows executable (app 2868840) also gets
 `--accessibility disabled` automatically to work around startup crashes. This
 disables the game's screen-reader support in Proton without changing saved Steam

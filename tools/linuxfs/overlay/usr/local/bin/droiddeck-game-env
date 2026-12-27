@@ -651,6 +651,55 @@ def names_module(overrides, names):
     return False
 
 
+MOD_LOADERS = {"doorstop_config.ini", "melonloader", "ue4ss.dll"}
+MOD_LOADER_DLLS = ("dinput", "dinput8", "dsound", "dwmapi", "msacm32", "msvfw32", "version", "winhttp", "wininet", "winmm")
+
+
+def folder_names(folder):
+    try:
+        return {entry.lower(): entry for entry in os.listdir(folder)}
+    except OSError:
+        return {}
+
+
+def has_mod_loader(folder, names):
+    if MOD_LOADERS & names.keys():
+        return True
+    if "ue4ss" in names and "ue4ss.dll" in folder_names(os.path.join(folder, names["ue4ss"])):
+        return True
+    plugins = [names] + [folder_names(os.path.join(folder, names[name])) for name in ("scripts", "plugins", "update") if name in names]
+    return any(entry.endswith(".asi") for entries in plugins for entry in entries)
+
+
+def mod_loader_overrides(exe, own):
+    folder = os.path.dirname(exe if exe in COMPANION_REPLACED else store_game_exe(exe))
+    folders = [folder]
+    for name, entry in sorted(folder_names(folder).items()):
+        binaries = os.path.join(folder, entry, "Binaries", "Win64")
+        if name != "engine" and any(file.endswith(".exe") for file in folder_names(binaries)):
+            folders.append(binaries)
+    found = []
+    for path in folders:
+        names = folder_names(path)
+        if has_mod_loader(path, names):
+            found += [dll for dll in MOD_LOADER_DLLS if dll + ".dll" in names and dll not in found and not names_module(own, {dll})]
+    return ";".join(dll + "=n,b" for dll in found)
+
+
+def add_mod_loader(command, env, config, app_id, inherited):
+    scopes = [config.get("shared") or {}, (config.get("games") or {}).get(app_id) or {}]
+    chosen = [scope["WINEDLLOVERRIDES"] for scope in scopes if "WINEDLLOVERRIDES" in scope]
+    if chosen and chosen[-1] is None:
+        return env
+    current = env.get("WINEDLLOVERRIDES")
+    loader = mod_loader_overrides(command[2], ";".join(value for value in (inherited, current, *chosen) if isinstance(value, str)))
+    combined = ";".join(filter(None, (current, loader)))
+    if not loader or len(combined) > 8192:
+        return env
+    print("droiddeck-game-env: mod loader beside the game: " + loader, file=sys.stderr)
+    return dict(env, WINEDLLOVERRIDES=combined)
+
+
 def mono_runtime(exe):
     exe = store_game_exe(exe)
     folder = os.path.dirname(exe)
@@ -4122,6 +4171,8 @@ def main():
         if diagnostic_app_id is not None and isinstance(xbox_result, int):
             diagnostic_game_exit(diagnostic_app_id, xbox_result, "xbox", xbox_result % 256)
         return xbox_result
+    if app_id and waiting and len(command) > 2:
+        env = add_mod_loader(command, env, launch_config if launch_config_valid else {}, app_id, os.environ.get("WINEDLLOVERRIDES"))
     after = None
     prefix = env.get("STEAM_COMPAT_DATA_PATH", "").rstrip("/")
     if app_id and prefix and len(command) > 1 and command[1] == "waitforexitandrun":
