@@ -139,7 +139,8 @@ DroidDeck is [GPL-3.0](LICENSE). Steam and Proton belong to Valve Corporation. V
 <details>
 <summary><b>Desktop</b></summary>
 
-- The KDE pacman repository snapshots [Arch Linux ARM](https://archlinuxarm.org) and installs with [pacman](https://gitlab.archlinux.org/pacman/pacman) (GPL-2.0-or-later).
+- The Linux runtime is [Ubuntu](https://ubuntu.com) 26.04 LTS, and its desktop is [Kubuntu](https://kubuntu.org)'s Plasma.
+- FEX and gamescope are built in [Arch Linux ARM](https://archlinuxarm.org). The desktop packages from before the move to Ubuntu came from its repositories and installed with [pacman](https://gitlab.archlinux.org/pacman/pacman) (GPL-2.0-or-later).
 - [KWin](https://invent.kde.org/plasma/kwin) (GPL-2.0-or-later) is patched to pass on the scroll data its `wayland_backend.cpp` leaves as a TODO.
 - Read without taking code: [Qt](https://code.qt.io/cgit/qt/qtbase.git)'s `qwaylandinputdevice.cpp` and `qguiapplication.cpp`, [Konsole](https://invent.kde.org/utilities/konsole)'s `TerminalDisplay.cpp`, and [Mesa](https://gitlab.freedesktop.org/mesa/mesa)'s `u_threaded_context.c` and `zink_resource.c`.
 - The Steam Keyboard window rule follows Valve's `steamdeck-kde-presets` with [Bazzite](https://github.com/ublue-os/bazzite)'s `0001-steam-virtual-keyboard.patch`.
