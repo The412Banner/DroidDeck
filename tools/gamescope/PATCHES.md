@@ -705,3 +705,14 @@ In the last row the correction is blended in linear light instead of in the outp
 while the picture itself is right. DroidDeck loads no mura image, so that row does not occur in its sessions.
 Upstream 3.16.29 through 3.17.4 and its main branch still drop the last step.
 `tools/gamescope/tests/composite-encoding.cpp` checks the four cases of the rule.
+
+## 0162 Wayland backend: the output images are given back while nothing is composited
+
+A composited frame goes into one of five shared output images as large as the screen, made on first use (0139). Opening
+the Steam menu once is such a use, and the set then stayed for the whole session: 41 MB at 1920x1080 and 62 MB at
+2688x1216, in graphics memory that cannot be swapped out, while the game's own buffers went to the display directly.
+Ten seconds after the last composited frame the set is now dropped. The next composited frame makes it again.
+On an AYN Thor the app's graphics memory was 212 MB with the menu open and 149 MB fifteen seconds after it closed, 45 MB
+of it from this patch. On a RedMagic 12 Pro with a 30 fps game it went from 155 back to the 79 MB from before the menu.
+Hosts that release buffers before scanout composite nearly every frame of a 60 fps game (0148, 0157), so the set stays
+in use for those.
