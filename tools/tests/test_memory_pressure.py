@@ -79,6 +79,7 @@ dd_memory_relieve() { _dd_need=0; }
 dd_memory_note() { :; }
 dd_client_readback() { :; }
 dd_client_store() { :; }
+dd_heavy_store() { :; }
 dd_steam_sleep() { :; }
 sample() { dd_memory_tick; dd_memory_poll_interval; echo "$NOW:$_dd_poll_seconds"; }
 game=0; sample
@@ -150,6 +151,7 @@ dd_memory_relieve() { echo "$_dd_sample_at $_dd_rate $_dd_need $_dd_psi $_dd_ret
 dd_memory_note() { :; }
 dd_client_readback() { :; }
 dd_client_store() { :; }
+dd_heavy_store() { :; }
 dd_steam_sleep() { :; }
 NOW=5; dd_memory_tick
 ''')

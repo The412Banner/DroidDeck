@@ -49,6 +49,7 @@
 #endif
 #define SHORTEST_RUN (4 * PAGE)
 #define LONGEST_RUN (1ULL << 20)
+#define MOST_RUNS 8192
 #define KEEP_FREE (1ULL << 30)
 #define SWAPPED(e) (((e) >> 62 & 1) && !((e) >> 58 & 1))  // bit 58: a guard page, which cannot be read
 
@@ -64,6 +65,7 @@ static struct run *runs;
 static size_t nruns, room;
 static struct vma *vmas;
 static size_t nvmas, vroom, mappings;
+static int guarded;
 static double limit;
 static uint64_t longest_run = LONGEST_RUN;
 static char copy[PIECE], buf[1 << 18];
@@ -234,6 +236,7 @@ static int build_table(void) {
 // a discard has to find that also when it could not be read at this moment.
 // Never memory of a file: a discard gives that the bytes of the file again, not the zeroes moved memory gets.
 // Only up to last, when it is given: the kernel takes a while for each mapping.
+// Fails for a process with anti-cheat software, which may take a change of the memory map for a cheat.
 static int read_maps_to(int flags, uint64_t last) {
   static char line[8192], all[1 << 16];
   char p[64];
@@ -262,6 +265,7 @@ static int read_maps_to(int flags, uint64_t last) {
     name[strcspn(name, "\n")] = 0;
     ours = 0;
     seen++;
+    if (name[0] == '/' && (strcasestr(name, "easyanticheat") || strcasestr(name, "battleye") || strcasestr(name, "beclient"))) guarded = 1;
     int moved = name[0] == '/' && strstr(name, "/" DD_SPILL_NAME) != NULL, usable = perm[0] == 'r' && perm[2] != 'x' && perm[3] == 'p';
     if (!moved && (!usable || (name[0] && strcmp(name, "[heap]") && strncmp(name, "[anon:", 6)))) continue;
     ours = 1;
@@ -271,7 +275,7 @@ static int read_maps_to(int flags, uint64_t last) {
   }
   fclose(f);
   if (whole) mappings = seen;
-  return 0;
+  return guarded ? -1 : 0;
 }
 
 static int read_maps(int flags) { return read_maps_to(flags, UINT64_MAX); }
@@ -320,6 +324,25 @@ static void find_runs(void) {
       pg += (uint64_t)got;
     }
   }
+}
+
+// Leaves what one move takes, and returns its size. The longest come first: each run costs the process up to two mappings.
+static uint64_t choose_runs(uint64_t max) {
+  static size_t of[LONGEST_RUN / PAGE + 1];
+  memset(of, 0, sizeof of);
+  for (size_t i = 0; i < nruns; i++) of[runs[i].len / PAGE]++;
+  uint64_t total = 0;
+  size_t n = 0, kept = 0;
+  for (size_t len = LONGEST_RUN / PAGE; len; len--) {
+    size_t fit = (size_t)((max - total) / (len * PAGE));
+    if (fit > MOST_RUNS - n) fit = MOST_RUNS - n;
+    if (of[len] > fit) of[len] = fit;
+    n += of[len], total += of[len] * len * PAGE;
+  }
+  for (size_t i = 0; i < nruns; i++)
+    if (of[runs[i].len / PAGE]) of[runs[i].len / PAGE]--, runs[kept++] = runs[i];
+  nruns = kept;
+  return total;
 }
 
 static int prot_of(const struct run *r) {
@@ -440,6 +463,8 @@ static int move_memory(const char *directory, uint64_t max) {
   char p[512];
   struct statvfs fs;
   if (asked_to_end()) { puts("not now"); return 5; }
+  // Before anything reaches the process.
+  if (read_maps(0)) return guarded ? puts("anti-cheat software"), 4 : 1;
   if (statvfs(directory, &fs)) { perror("ddspill"); return 1; }
   remove_leftovers(directory);
   snprintf(p, sizeof p, "%s/" DD_SPILL_NAME "%d", directory, getpid());
@@ -448,7 +473,10 @@ static int move_memory(const char *directory, uint64_t max) {
   unlink(p);
   int why = connect_mover(out);
   if (why) { puts(why == 4 ? "not a process this works on" : "no answer from the process"); return why; }
-  const int wait = limit ? LONGEST_WAIT / 8 : LONGEST_WAIT;
+  // A game short of memory has threads that wait for a page, and stop late. Its memory map alone may take most of a stop to
+  // read, so what is left for moving is counted from there: many stops that each move next to nothing hold it up for longer.
+  const int game = limit > 10;
+  const int wait = !limit ? LONGEST_WAIT : game ? (int)(3 * limit) : LONGEST_WAIT / 8;
   struct stops seen = {0};
   why = DD_MOVE_LATER;
   for (int tries = 0; tries < 20 && why == DD_MOVE_LATER; tries++) {
@@ -470,12 +498,9 @@ static int move_memory(const char *directory, uint64_t max) {
   if (peek(state_at, &s, sizeof s)) return 1;
   old_table = s.table;
   if (async_io()) { puts("the kernel writes to its memory on its own"); return 4; }
-  if (read_maps(1)) return 1;
+  if (read_maps(1)) return guarded ? puts("anti-cheat software"), 4 : 1;
   find_runs();
-  for (size_t i = 0; i < nruns; i++) {
-    if (total + runs[i].len > max || i == 8192) nruns = i;
-    else total += runs[i].len;
-  }
+  total = choose_runs(max);
   if (!nruns) { puts("nothing to move"); return 0; }
   if ((uint64_t)fs.f_bavail * fs.f_frsize < KEEP_FREE + total) { puts("not enough storage"); return 3; }
   // With its room set aside the file cannot fail for want of storage once the process depends on it.
@@ -530,7 +555,8 @@ static int move_memory(const char *directory, uint64_t max) {
     } else {
       bad = read_maps_to(0, parts[n - 1].r.addr + parts[n - 1].r.len);
     }
-    for (; k < n && !first && !bad && !crowded && (!count || ms() - since < budget); k++) {
+    const double from = game ? ms() : since;
+    for (; k < n && !first && !bad && !crowded && (!count || ms() - from < budget); k++) {
       struct part *q = &parts[k];
       int prot = prot_of(&q->r);
       if (prot < 0 || !same(q)) { gone++; continue; }
@@ -550,7 +576,7 @@ static int move_memory(const char *directory, uint64_t max) {
     if (a.result) { ended = "; the mover had let go"; bad = 1; break; }
     double rest = BETWEEN_STOPS;
     if (limit && t > limit) {
-      budget /= 2, far += t > 2 * limit;
+      budget = game && budget < limit / 2 ? limit / 4 : budget / 2, far += t > 2 * limit;
       if (far >= 5 && far * 4 > seen.count) { ended = "; its stops take too long"; break; }
       if (t * 20e3 > rest) rest = t * 20e3;
     } else if (limit) {
@@ -560,6 +586,7 @@ static int move_memory(const char *directory, uint64_t max) {
   }
   if (off < total && ftruncate(out, (off_t)off)) perror("ddspill");
   if (fdatasync(out)) bad = unwritten = 1;
+  if (guarded) ended = "; anti-cheat software", bad = 4;
   char beyond[96] = "";
   if (limit) snprintf(beyond, sizeof beyond, "%zu over %.3g ms, %.1f ms on average to hold it, ", seen.over, limit,
                       seen.count ? seen.holding / (double)seen.count : 0);

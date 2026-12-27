@@ -139,7 +139,7 @@ run() { for NOW in $(seq "$1" "$2"); do dd_memory_tick; done; }
 
     def tick(self, body):
         functions = '\n'.join(function_source(name) for name in (
-            'dd_memory_need', 'dd_memory_relieve', 'dd_memory_note', 'dd_client_readback', 'dd_store_strained', 'dd_store_end', 'dd_front_known', 'dd_of_front', 'dd_store_list', 'dd_client_store', 'dd_memory_scan_due', 'dd_memory_tick',
+            'dd_memory_need', 'dd_memory_relieve', 'dd_memory_note', 'dd_client_readback', 'dd_store_strained', 'dd_store_end', 'dd_front_known', 'dd_of_front', 'dd_store_list', 'dd_client_store', 'dd_heavy_store', 'dd_memory_scan_due', 'dd_memory_tick',
             'dd_largest_first', 'dd_trim_group'))
         with tempfile.TemporaryDirectory() as tmp:
             script = (functions + self.TICK + body).replace('/tmp/.dd-zram', tmp + '/ctl')
@@ -277,7 +277,7 @@ available=4000 apps=" 413150" swap=64
     def store(self, body, tool=MOVE, mode=0o755, helpers=(10, 12), zygotes=(), others=()):
         functions = '\n'.join(function_source(name) for name in (
             'dd_memory_need', 'dd_memory_relieve', 'dd_memory_note', 'dd_client_readback', 'dd_memory_scan_due', 'dd_memory_tick',
-            'dd_largest_first', 'dd_trim_group', 'dd_store_strained', 'dd_store_end', 'dd_front_known', 'dd_of_front', 'dd_store_list', 'dd_client_store'))
+            'dd_largest_first', 'dd_trim_group', 'dd_store_strained', 'dd_store_end', 'dd_front_known', 'dd_of_front', 'dd_store_list', 'dd_client_store', 'dd_heavy_store'))
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for pid, name in {10: 'steam', 11: 'steam', 12: 'steam', 20: 'services.exe', 21: 'Game.exe', 22: 'gamescope-wl'}.items():
@@ -293,9 +293,10 @@ available=4000 apps=" 413150" swap=64
                 (root / 'ddspill').write_text(tool)
                 (root / 'ddspill').chmod(mode)
             (root / 'log').touch()
+            (root / 'proc/21/maps').write_text('7f00 r-xp /g/Game.exe' + chr(10))
             script = (functions + self.TICK + self.STORE + body).replace('/tmp/.dd-zram', tmp + '/ctl')
             script = script.replace('/tmp/.dd-clock-shift', tmp + '/shift')
-            script = script.replace('/usr/local/bin/ddspill', tmp + '/ddspill').replace('/proc/$_p/comm', tmp + '/proc/$_p/comm').replace('/proc/$_q/', tmp + '/proc/$_q/').replace('/proc/$_p/cmdline', tmp + '/proc/$_p/cmdline')
+            script = script.replace('/usr/local/bin/ddspill', tmp + '/ddspill').replace('/proc/$_p/comm', tmp + '/proc/$_p/comm').replace('/proc/$_q/', tmp + '/proc/$_q/').replace('/proc/$_p/cmdline', tmp + '/proc/$_p/cmdline').replace('/proc/$_heavy/', tmp + '/proc/$_heavy/')
             result = run_bash((f'NOW=0 ROOT={tmp}\nset -u\n' + STATE + script).replace('SECONDS', 'NOW'))
             self.assertEqual((0, ''), (result.returncode, result.stderr))
             return (root / 'log').read_text().splitlines()
@@ -387,6 +388,69 @@ available=4000 apps=" 413150" swap=64
             self.assertEqual([self.ASKED, 'move:180 10 /var/tmp 512', 'ended'], self.store(
                 'beside=1; run 0 181; begun; psi=1999 file=239; run 182 185; [ ! -e /tmp/.dd-zram.store.end ] || echo early >> "$ROOT/log"; '
                 f'{short}; run 186 187; wait\n', tool=slow))
+
+    # What of the game goes to storage, with one eighth of 7168 MB as the limit for memory being short.
+    def heavy(self, body, **more):
+        return [line for line in self.store('available=800 swap=300; ' + body, **more) if line.startswith('move:') and ' 21 ' in line]
+
+    HEAVY = '21 /var/tmp 1024 20'
+
+    def test_a_game_the_device_has_too_little_memory_for_goes_to_storage(self):
+        self.assertEqual([], self.heavy('available=896; run 0 400' + chr(10)))
+        self.assertEqual([], self.heavy('swap=255; run 0 400' + chr(10)))
+        self.assertEqual(['move:60 ' + self.HEAVY], self.heavy('run 0 100' + chr(10)))
+        # Also while programs wait for memory and the file cache is small, which puts off the move of the client.
+        self.assertEqual(['move:60 ' + self.HEAVY], self.heavy('available=300 psi=3000 file=100; run 0 100' + chr(10)))
+        self.assertEqual([], self.heavy('DD_GAME_STORE=0; run 0 100' + chr(10)))
+        self.assertEqual([], self.heavy('DD_CLIENT_STORE=0; run 0 100' + chr(10)))
+
+    def test_a_game_goes_to_storage_again_only_a_few_times(self):
+        self.assertEqual(6, len(self.heavy('run 0 1500' + chr(10))))
+        self.assertEqual(7, len(self.heavy('run 0 1500; apps=" 620"; run 1501 1570' + chr(10))))
+
+    def test_a_game_that_did_not_stop_in_time_is_tried_again(self):
+        late = self.MOVE + 'echo "%s; it did not stop in time"' + chr(10)
+        self.assertEqual(['move:60 ' + self.HEAVY] * 8, self.heavy('run 0 100' + chr(10), tool=late % 'the process'))
+        # All attempts of one move share its limit.
+        self.assertEqual(['move:60 21 /var/tmp %d 20' % left for left in (1024, 623, 222)],
+                         self.heavy('run 0 100' + chr(10), tool=late % 'moved 400 MB in 2 stops'))
+
+    def test_leaving_the_game_ends_its_move(self):
+        slow = self.MOVE + 'for _ in $(seq 500); do [ ! -e "$ROOT/ctl.store.end" ] || { echo ended >> "$ROOT/log"; exit 0; }; sleep 0.01; done' + chr(10)
+        self.assertIn('ended', self.store('beside=1 available=800 swap=300; run 0 61; begun; focus=1; run 62 70; wait' + chr(10), tool=slow))
+
+    def test_a_process_that_gets_the_number_of_the_game_is_left_alone(self):
+        late = self.MOVE + ('mv "$ROOT/proc/21" "$ROOT/gone"; mkdir "$ROOT/proc/21"; mv "$ROOT/gone/maps" "$ROOT/proc/21/maps"; '
+                            'echo "it does not stop"') + chr(10)
+        self.assertEqual(['move:60 ' + self.HEAVY], self.heavy('run 0 100' + chr(10), tool=late))
+
+    def test_a_game_waits_until_the_web_helpers_have_written_their_memory(self):
+        nl = chr(10)
+        for woken in ('', 'rm -f /tmp/.dd-zram.asleep; '):
+            for mode in ('1', 'auto'):
+                with self.subTest(woken=bool(woken), mode=mode):
+                    body = ('DD_STEAM_SLEEP=%s; _dd_slept=$$; _dd_held_at=55; : > /tmp/.dd-zram.asleep; : > /tmp/.dd-zram.ack.s$$; '
+                            'run 0 60; %s' % (mode, woken))
+                    self.assertEqual([], self.heavy(body + 'run 61 100' + nl))
+                    self.assertEqual(['move:81 ' + self.HEAVY], self.heavy(body + 'run 61 80; echo 900 > /tmp/.dd-zram.ack.s$$; run 81 100' + nl))
+        # One that has not begun yet may still do so, one that never does is not waited for.
+        self.assertEqual(['move:65 ' + self.HEAVY], self.heavy('_dd_slept=$$; _dd_held_at=55; run 0 100' + nl))
+        gone = '_dd_slept=999999999; _dd_held_at=55; : > /tmp/.dd-zram.ack.s999999999; run 0 100'
+        self.assertEqual(['move:60 ' + self.HEAVY], self.heavy(gone + nl))
+
+    def test_a_loaded_session_moves_a_game_again(self):
+        # The number of a move from before the load is anyone's now, here this shell's, and the limit of moves was reached.
+        body = 'run 0 1500; _dd_heavy_pid=$$' + chr(10) + self.LOAD + 'run 1501 1570' + chr(10)
+        self.assertEqual(7, len(self.heavy(body)))
+        self.assertEqual(6, len(self.heavy(body.replace(self.LOAD, ''))))
+
+    def test_no_other_move_begins_before_the_one_of_a_game_left_behind_has_ended(self):
+        # This tool does not end when it is asked to.
+        stuck = self.MOVE + 'until [ -e "$ROOT/go" ]; do sleep 0.01; done' + chr(10)
+        log = self.store('beside=1 available=800 swap=300; run 0 61; begun; focus=1; run 62 70; focus=0; run 71 400; '
+                         '[ -e /tmp/.dd-zram.store.end ] && echo kept >> "$ROOT/log"; : > "$ROOT/go"; wait' + chr(10), tool=stuck)
+        self.assertEqual(['move:60 ' + self.HEAVY], [line for line in log if line.startswith('move:')])
+        self.assertIn('kept', log)
 
     def test_the_game_in_front_is_left_alone_whatever_its_name(self):
         # 30 is a Python game in front, 31 what it started, 32 a helper beside it.

@@ -196,6 +196,9 @@ class DdspillTest(unittest.TestCase):
     def test_the_move_ends_before_the_process_runs_out_of_mappings(self):
         self.assertIn("too many mappings", self.check("crowded"))
 
+    def test_the_move_ends_when_the_game_loads_anti_cheat_software(self):
+        self.assertIn("anti-cheat software", self.check("guarded"))
+
     def test_a_sleep_does_not_start_again_at_each_stop(self):
         self.check("sleep")
 

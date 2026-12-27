@@ -329,6 +329,12 @@ static void *writer(void *arg) {
   return arg;
 }
 
+static void *load_later(void *module) {
+  while (!moved_pages(0, PAGES)) usleep(1000);
+  CHECK(mmap(NULL, PAGE, PROT_READ, MAP_PRIVATE, *(int *)module, 0) != MAP_FAILED);
+  return NULL;
+}
+
 static int on_itself(const char *mode) {
   prepare();
   if (!strcmp(mode, "storage")) {
@@ -437,6 +443,20 @@ static int on_itself(const char *mode) {
     CHECK(run() == 0);
     CHECK(region[205 * PAGE + 2] == 3 && holds(204, value(204)) && moved_pages(205, 206) == 0 && moved_pages(4, 20) == 16);
     CHECK(moved_pages(200, 1400) >= 1200 - 256);
+  } else if (!strcmp(mode, "guarded")) {
+    char path[4096];
+    snprintf(path, sizeof path, "%s/EasyAntiCheat_x64.so", directory);
+    int module = open(path, O_RDWR | O_CREAT, 0600);
+    CHECK(module >= 0 && !unlink(path) && !ftruncate(module, PAGE));
+    between_stops = 50000;
+    pthread_t thread;
+    CHECK(!pthread_create(&thread, NULL, load_later, &module));
+    CHECK(run() == 4 && !pthread_join(thread, NULL));
+    CHECK(moved_pages(0, PAGES) < PAGES / 2);
+    same_as_before();
+    // What the tool stores first in the process it moves.
+    net->orders = -7;
+    CHECK(run() == 4 && net->orders == -7);
   } else if (!strcmp(mode, "aio")) {
     unsigned long context = 0;
     if (syscall(SYS_io_setup, 8, &context)) return 77;
@@ -682,6 +702,8 @@ static int on_itself(const char *mode) {
       int st;
       while (waitpid(child, &st, 0) != child) {}
       CHECK(by_tool || WIFEXITED(st));
+      // Killed between leaving its number and the signal that goes with it, the tool leaves a request nobody has seen.
+      if (net->tool) kill(getpid(), SIGURG);
       CHECK(all_quiet());
       same_as_before();
       size_t moved = moved_pages(0, PAGES);
@@ -799,6 +821,10 @@ static int find(void) {
   const struct run want[] = {{30, 4}, {4100, 12}, {4112, 28}, {5000, 256}, {5256, 144}, {9190, 10}, {9200, 10}};
   CHECK(nruns == sizeof want / sizeof *want);
   for (size_t i = 0; i < nruns; i++) CHECK(runs[i].addr == want[i].addr * PAGE && runs[i].len == want[i].len * PAGE);
+  // Without room for all of them the longest are moved, still in the order of their addresses.
+  CHECK(choose_runs(433 * PAGE) == 432 * PAGE && nruns == 4);
+  CHECK(runs[0].addr == 30 * PAGE && runs[1].addr == 4112 * PAGE && runs[2].addr == 5000 * PAGE && runs[3].addr == 5256 * PAGE);
+  CHECK(choose_runs(3 * PAGE) == 0 && !nruns);
   return 0;
 }
 
