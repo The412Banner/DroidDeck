@@ -47,6 +47,12 @@ data class InputProfile(
     fun withBinding(role: InputRole, control: InputControl, action: InputAction) =
         copy(bindings = bindings + (role to (bindings[role].orEmpty() + (control to action))))
 
+    /** The host maps a controller's own buttons, so a remote controller applies the on-screen bindings alone. */
+    fun onScreenOnly(): InputProfile {
+        fun <T> Map<InputRole, T>.onScreen() = filterKeys { it == InputRole.PRIMARY }
+        return InputProfile(id, bindings.onScreen(), elements = elements.onScreen(), clicks = clicks.onScreen())
+    }
+
     fun elementAction(role: InputRole, id: String, control: InputControl): InputAction =
         elements[role]?.get(id) ?: if (id == "legacy:${control.id}") action(role, control) else InputAction.Disabled
 

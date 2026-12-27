@@ -120,10 +120,10 @@ internal object LanShare {
     }
 
     /** Only a home network's address will do: a phone network or a VPN would show the folder to strangers. */
-    private fun localAddress(): InetAddress? = runCatching {
+    fun localAddress(): Inet4Address? = runCatching {
         NetworkInterface.getNetworkInterfaces().toList().filter { it.isUp && !it.isLoopback && !it.isPointToPoint && !it.name.startsWith("rmnet") }
             .sortedBy { if (it.name.startsWith("wlan") || it.name.startsWith("eth")) 0 else 1 }
-            .flatMap { it.inetAddresses.toList() }.firstOrNull { it is Inet4Address && it.isSiteLocalAddress }
+            .flatMap { it.inetAddresses.toList() }.filterIsInstance<Inet4Address>().firstOrNull { it.isSiteLocalAddress }
     }.getOrNull()
 
     private fun labels(context: Context): JSONObject = JSONObject()

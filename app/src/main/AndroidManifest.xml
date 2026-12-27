@@ -407,6 +407,13 @@
             android:theme="@style/SessionTheme" />
 
         <activity
+            android:name=".ui.RemoteControllerActivity"
+            android:exported="false"
+            android:theme="@style/SessionTheme"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density" />
+
+        <activity
             android:name=".SessionActivity"
             android:exported="false"
             android:supportsPictureInPicture="true"

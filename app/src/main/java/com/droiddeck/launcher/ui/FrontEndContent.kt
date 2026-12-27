@@ -283,6 +283,10 @@ private fun Content(
         NexusPage(s, modifier.padding(horizontal = padH).padding(top = padV))
         return
     }
+    if (selected == "remote-controller") {
+        RemoteControllerPage(modifier.padding(horizontal = padH).padding(top = padV))
+        return
+    }
     if (selected == COMPANIONS_TAB) {
         CompanionsPage(modifier.padding(horizontal = padH).padding(top = padV))
         return

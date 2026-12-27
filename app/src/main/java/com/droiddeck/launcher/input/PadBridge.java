@@ -176,6 +176,54 @@ public final class PadBridge {
                 ? slotJoyCons.get(slot * 2 + side) : NO_CONTROLLER;
     }
 
+    private java.util.function.Consumer<PadState> capture;
+    private int remoteSlot = -1;
+    private final PadState remote = new PadState();
+    private final PadState withRemote = new PadState();
+    private InputRouter.PadSource remoteRoute;
+
+    public static PadBridge sender(File directory, java.util.function.Consumer<PadState> capture) {
+        PadBridge bridge = new PadBridge(directory);
+        bridge.capture = capture;
+        return bridge;
+    }
+
+    public synchronized int remoteInput(int preferred, PadState frame) {
+        if (remoteSlot < 0) {
+            int slot = RemoteSlots.choose(firstPlayerSlot(), preferred, owners);
+            if (slot < 0) return -1;
+            remoteSlot = slot;
+            if (inputRouter != null) remoteRoute = inputRouter.pad(InputRole.PHYSICAL, remote);
+        }
+        remote.copyFrom(frame);
+        publish(remoteSlot);
+        return remoteSlot - firstPlayerSlot();
+    }
+
+    public synchronized void disconnectRemote() {
+        int slot = remoteSlot;
+        if (slot < 0) return;
+        remote.clear();
+        publish(slot);
+        if (remoteRoute != null) remoteRoute.close();
+        remoteRoute = null;
+        remoteSlot = -1;
+        if (slot > 0 && owners[slot] == NO_CONTROLLER && playerWriters[slot] != null) {
+            playerWriters[slot].destroy();
+            playerWriters[slot] = null;
+        } else if (slot == 0 && !builtinPad && owners[0] == NO_CONTROLLER && open) {
+            writer.release();
+            open = false;
+        }
+    }
+
+    private PadState mergeRemote(int slot, PadState local) {
+        if (slot != remoteSlot) return local;
+        withRemote.copyFrom(local);
+        withRemote.merge(remoteRoute == null ? remote : remoteRoute.route(remote));
+        return withRemote;
+    }
+
     public PadBridge(File fakeInputDir) {
         this.fakeInputDir = fakeInputDir;
         writer = new FakeInputWriter(fakeInputDir.getAbsolutePath(), 0);
@@ -234,6 +282,7 @@ public final class PadBridge {
     }
 
     private int firstPlayerSlot() {
+        if (capture != null) return 0;
         return firstSlot;
     }
 
@@ -262,6 +311,7 @@ public final class PadBridge {
     }
 
     public synchronized boolean start() {
+        if (capture != null) return true;
         if (!open) {
             open = writer.open();
             Log.i(TAG, "ring slot 0" + (open ? " open" : " NOT open"));
@@ -270,6 +320,7 @@ public final class PadBridge {
     }
 
     public synchronized void stop() {
+        disconnectRemote();
         controllersSettling = false;
         mainHandler.removeCallbacks(settledSync);
         guideTapPressed = false;
@@ -476,6 +527,7 @@ public final class PadBridge {
 
     /** Pairing two Joy-Cons releases what either one holds, so a waiting pair joins before its input counts. */
     private int inputSlotFor(InputDevice device) {
+        if (capture != null) return slotFor(device);
         if (controllersSettling) {
             if (playerSlot(device.getId()) < 0 && earlierControllersFillSlots(device)) return -1;
             pairWaitingJoyCon(device);
@@ -1517,8 +1569,8 @@ public final class PadBridge {
             Log.i(TAG, "\"" + device.getName() + "\" (id " + id + ") joins \"" + owner.getName() + "\" as player " + (slot + 1));
             return slot;
         }
-        for (int slot = firstPlayerSlot(); slot < SLOTS; slot++) {
-            if (owners[slot] != NO_CONTROLLER) continue;
+        for (int slot = firstPlayerSlot(); slot < (capture == null ? SLOTS : 1); slot++) {
+            if (owners[slot] != NO_CONTROLLER || (slot != firstPlayerSlot() && remoteSlot == slot)) continue;
             owners[slot] = id;
             if (slot == 0) primaryDevice = PhysicalInputKey.Companion.identity(device);
             Log.i(TAG, "\"" + device.getName() + "\" (id " + id + ") is player " + (slot + 1));
@@ -1589,13 +1641,17 @@ public final class PadBridge {
         if (slot == 0) {
             clearPlayerState(0);
             publish();
-            if (!builtinPad && open) {
+            if (!builtinPad && remoteSlot != 0 && open) {
                 writer.release();
                 open = false;
             }
             return;
         }
         clearPlayerState(slot);
+        if (slot == remoteSlot) {
+            publish(slot);
+            return;
+        }
         if (playerWriters[slot] != null) {
             playerWriters[slot].destroy();
             playerWriters[slot] = null;
@@ -1637,6 +1693,7 @@ public final class PadBridge {
             return;
         }
         PadState output = physicalRoutes[slot] == null ? playerStates[slot] : physicalRoutes[slot].route(playerStates[slot]);
+        output = mergeRemote(slot, output);
         FakeInputWriter player = playerWriters[slot];
         if (player == null) {
             player = new FakeInputWriter(fakeInputDir.getAbsolutePath(), nodeForPlayer(slot));
@@ -1655,7 +1712,7 @@ public final class PadBridge {
     }
 
     private void publish() {
-        if (!builtinPad && !open && owners[0] == NO_CONTROLLER && partners[0] == NO_CONTROLLER) return;
+        if (remoteSlot != 0 && !builtinPad && !open && owners[0] == NO_CONTROLLER && partners[0] == NO_CONTROLLER) return;
         PadState output = physicalRoutes[0] == null ? state : physicalRoutes[0].route(state);
         boolean mouseRoute = (!touchSources.isEmpty() || touchMouseActive) && touchRoute != null && touchRoute.active();
         touchMouseActive = mouseRoute && !touchSources.isEmpty();
@@ -1674,6 +1731,11 @@ public final class PadBridge {
             output = combinedState;
         }
         if (mouseRoute) touchRoute.accept(routedTouch);
+        if (capture != null) {
+            capture.accept(output);
+            return;
+        }
+        output = mergeRemote(0, output);
         boolean guide = systemGuidePressed || qamChordActive || guideTapPressed || homeGuidePressed;
         boolean routedQam = output.isDown(PadState.QAM);
         boolean routedQamStarted = routedQam && !routedQamPressed;

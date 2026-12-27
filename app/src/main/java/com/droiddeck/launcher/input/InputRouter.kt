@@ -15,6 +15,16 @@ interface InputOutput {
     fun requestMotion()
 }
 
+/** A remote link carries controller states only: keys, mouse and app commands have nowhere to go. */
+internal object PadOnlyOutput : InputOutput {
+    override fun key(code: Int, down: Boolean) = Unit
+    override fun button(code: Int, down: Boolean) = Unit
+    override fun pointer(dx: Float, dy: Float) = Unit
+    override fun scroll(steps: Int) = Unit
+    override fun command(command: InputCommand) = Unit
+    override fun requestMotion() = Unit
+}
+
 class InputRouter @JvmOverloads constructor(
     private val output: InputOutput,
     private val momentum: () -> Boolean = { true },
