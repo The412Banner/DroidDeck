@@ -201,6 +201,7 @@ class MachlatorToolTest(unittest.TestCase):
         self.assertEqual(listed.read_text(), "1562430 %s %s\n" % ((self.tmp / "args.pid").read_text().strip(),
                                                                  (self.tmp / "args.start").read_text().strip()))
         self.assertIn("DISABLE_VK_LAYER_VALVE_steam_fossilize_1=1", environment)
+        self.assertIn("MACHLATOR_MEM_RESERVE_MIB=0", environment)
         self.assertTrue((compat / "machlator" / "logs").is_dir())
 
     def store_launch(self, code, verb="waitforexitandrun"):

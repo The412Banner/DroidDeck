@@ -919,6 +919,9 @@ if [ "${SteamAppId:-}" = 1091500 ]; then
   fi
 fi
 mkdir -p "$data/logs"
+# Machlator's Linux builds refuse graphics memory while less than an eighth of the RAM is free, which its Android builds
+# do not. On an 8 GB device a heavy game runs below that, and its textures turn magenta.
+export MACHLATOR_MEM_RESERVE_MIB=${MACHLATOR_MEM_RESERVE_MIB:-0}
 if [ -z "${MACHLATOR_STEAM_LIBDIR:-}" ] && [ -f "${STEAM_COMPAT_CLIENT_INSTALL_PATH:-$HOME/.local/share/Steam}/linuxarm64/steamclient.so" ]; then
   export MACHLATOR_STEAM_LIBDIR=${STEAM_COMPAT_CLIENT_INSTALL_PATH:-$HOME/.local/share/Steam}/linuxarm64
 fi
