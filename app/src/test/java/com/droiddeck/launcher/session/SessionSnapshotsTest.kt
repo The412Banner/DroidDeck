@@ -361,6 +361,20 @@ class SessionSnapshotsTest {
         }
     }
 
+    @Test fun aSaveThatCouldNotBePlacedSaysWhyWhateverTheDumperReports() {
+        val process = ProcessBuilder("sh", "-c", """
+            echo 'ddsnap: ready'
+            dd bs=1 count=1 of=reply 2>/dev/null
+            echo 'ddsnap: save cancelled'
+            exit 1
+        """.trimIndent()).directory(base).start()
+        val failure = SessionSnapshots.awaitDump(process, SessionSnapshots.SaveControl(), StringBuilder(), dumped("fA"), {}) {
+            SessionSnapshots.Failure("no room", untouched = true)
+        }
+        assertEquals("no room", failure!!.why)
+        assertFalse(failure.untouched)
+    }
+
     @Test fun cancellationDuringPlacementSendsAbort() {
         val process = ProcessBuilder("sh", "-c", """
             echo 'ddsnap: ready'

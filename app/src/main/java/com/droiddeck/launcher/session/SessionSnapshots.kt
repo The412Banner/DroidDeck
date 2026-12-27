@@ -599,7 +599,8 @@ object SessionSnapshots {
         if (exit == 0 && control.committed) return null
         if (exit == DDSNAP_UNTOUCHED && control.cancelled) return Failure("save cancelled", untouched = true)
         if (exit == DDSNAP_UNTOUCHED) placement.get()?.let { return it }
-        return dumpFailure(exit, output.toString(), fresh)
+        val failure = dumpFailure(exit, output.toString(), fresh)
+        return placement.get()?.let { Failure(it.why, failure.untouched, failure.final) } ?: failure
     }
 
     private fun putInPlace(base: File, id: String, commit: () -> Boolean = { true }): Boolean {
@@ -635,16 +636,18 @@ object SessionSnapshots {
         val from = stageAside ?: staged
         val stage = File(base, STAGE)
         val linked = isLink(stage) && runCatching { stage.canonicalFile == staged }.getOrDefault(false)
+        val moved = mutableListOf<File>()
         try {
             check(File(fresh, "set").isFile) { "missing process set" }
             if (input.isDirectory) check(input.renameTo(File(fresh, INPUT))) { "the controllers could not be saved" }
-            // A hard link preserves the live shim's path without copying gigabytes of GPU memory.
+            // Android refuses hard links in app data. The live shims go on with the files they hold open.
             if (from.isDirectory) {
                 val gpu = File(fresh, STAGE)
                 check(gpu.mkdir()) { "the GPU directory could not be created" }
                 val files = checkNotNull(from.listFiles()) { "the GPU directory could not be read" }
                 for (file in files) if (file.isFile && file.lastModified() >= startedAt - 60_000) {
-                    Files.createLink(File(gpu, file.name).toPath(), file.toPath())
+                    check(file.renameTo(File(gpu, file.name))) { "the staged GPU memory could not be moved into the slot" }
+                    moved += file
                 }
             }
             val bytes = fresh.walkTopDown().filter { it.isFile }.sumOf { it.length() }
@@ -663,6 +666,7 @@ object SessionSnapshots {
             )
             check(putInPlace(base, id, commit)) { "the snapshot could not be put in place" }
         } catch (e: Exception) {
+            for (file in moved) File(File(fresh, STAGE), file.name).renameTo(file)
             fresh.deleteRecursively()
             return Failure(e.message ?: "the snapshot could not be put in place", untouched = true, final = true)
         }
