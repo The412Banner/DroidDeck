@@ -514,6 +514,63 @@ static void nested_waits(void) {
   close(other_dev);
 }
 
+static int poll_ev, reset_evs[2];
+static volatile int waiter_ready, all_woken;
+
+static void *blocking_any_waiter(void *p) {
+  int *res = (int *)p;
+  uint32_t idx = 99;
+  __atomic_store_n(&waiter_ready, 1, __ATOMIC_RELEASE);
+  *res = wait_on(NT_WAIT_ANY, &poll_ev, 1, 31, 0, mono_ns(5000), &idx) == 0 && idx == 0;
+  return NULL;
+}
+
+static void *blocking_all_waiter(void *p) {
+  (void)p;
+  uint32_t idx = 99;
+  __atomic_store_n(&waiter_ready, 1, __ATOMIC_RELEASE);
+  int ok = wait_on(NT_WAIT_ALL, reset_evs, 2, 32, 0, mono_ns(5000), &idx) == 0 && idx == 0;
+  __atomic_store_n(&all_woken, ok ? 1 : -1, __ATOMIC_RELEASE);
+  return NULL;
+}
+
+static void zero_timeout_and_reset(void) {
+  poll_ev = event(0, 0);
+  int waiter_ok = 0;
+  pthread_t t;
+  waiter_ready = 0;
+  pthread_create(&t, NULL, blocking_any_waiter, &waiter_ok);
+  while (!__atomic_load_n(&waiter_ready, __ATOMIC_ACQUIRE)) usleep(100);
+  usleep(5000);
+  for (int i = 0; i < 64; i++) {
+    CHECK("zero_timeout_contended", wait_on(NT_WAIT_ANY, &poll_ev, 1, 30, 0, 0, NULL) == ETIMEDOUT);
+  }
+  uint32_t v = 0;
+  ioctl(poll_ev, NT_EVENT_SET, &v);
+  pthread_join(t, NULL);
+  CHECK("queued_waiter_still_wakes", waiter_ok == 1);
+  close(poll_ev);
+
+  reset_evs[0] = event(1, 0);
+  reset_evs[1] = event(1, 0);
+  waiter_ready = all_woken = 0;
+  pthread_create(&t, NULL, blocking_all_waiter, NULL);
+  while (!__atomic_load_n(&waiter_ready, __ATOMIC_ACQUIRE)) usleep(100);
+  usleep(5000);
+  ioctl(reset_evs[0], NT_EVENT_SET, &v);
+  struct event_args ea;
+  CHECK("read_under_all_hint", ioctl(reset_evs[0], NT_EVENT_READ, &ea) == 0 && ea.signaled == 1);
+  CHECK("reset_under_all_hint", prev_of(reset_evs[0], NT_EVENT_RESET, 0) == 1);
+  ioctl(reset_evs[1], NT_EVENT_SET, &v);
+  usleep(5000);
+  CHECK("reset_prevented_all_wake", __atomic_load_n(&all_woken, __ATOMIC_ACQUIRE) == 0);
+  ioctl(reset_evs[0], NT_EVENT_SET, &v);
+  pthread_join(t, NULL);
+  CHECK("all_wakes_after_re_set", __atomic_load_n(&all_woken, __ATOMIC_ACQUIRE) == 1);
+  close(reset_evs[0]);
+  close(reset_evs[1]);
+}
+
 int main(void) {
   alarm(60);
   dev = open("/dev/ntsync", O_RDWR | O_CLOEXEC);
@@ -533,6 +590,7 @@ int main(void) {
   bursts();
   oneshots();
   nested_waits();
+  zero_timeout_and_reset();
   printf("done fails=%d\n", fails);
   return fails != 0;
 }
