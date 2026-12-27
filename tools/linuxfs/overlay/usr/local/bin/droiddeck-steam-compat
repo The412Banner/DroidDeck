@@ -335,7 +335,7 @@ TOOLS_JS = r"""
 DOWNLOAD_FEEDS_JS = r"""
 (() => {
   if (window.__droiddeckFeeds) return "present";
-  const downloads = SteamClient.Downloads, feeds = new Set();
+  const { Apps: apps, Downloads: downloads } = SteamClient, feeds = new Set(), lists = [];
   const close = (feed) => { feed.handle?.unregister(); feed.handle = null; };
   for (const name of ["RegisterForDownloadOverview", "RegisterForDownloadItems"]) {
     const register = downloads[name];
@@ -347,23 +347,38 @@ DOWNLOAD_FEEDS_JS = r"""
       return { unregister: () => { feeds.delete(feed); close(feed); } };
     };
   }
+  const next = () => {
+    const [listener, list] = lists.shift() ?? [];
+    try { listener?.(list); } finally { self.timer = lists.length ? setTimeout(next, 100) : 0; }
+  };
   const self = {
     timer: 0,
     // Timers stand still while the page is held, so one that is overdue runs as soon as it goes on.
-    pause: (ms) => {
+    pause: (ms, later = 3000) => {
       feeds.forEach(close);
       clearTimeout(self.timer);
-      self.timer = setTimeout(() => { for (const feed of feeds) if (!feed.handle) feed.open(); }, ms);
+      self.timer = setTimeout(() => {
+        self.timer = setTimeout(next, later);
+        for (const feed of feeds) if (!feed.handle) feed.open();
+      }, ms);
       return feeds.size;
     },
   };
+  // Nothing ends this subscription. Whenever another computer with Steam comes or goes it brings the whole game list, up to
+  // four times and 60 ms of work each, so the ones from a hold are handled in order once the Steam menu is drawn.
+  const register = apps?.RegisterForAppOverviewChanges;
+  if (typeof register === "function") apps.RegisterForAppOverviewChanges = (listener) => register.call(apps, (list) => {
+    if (self.timer && (lists.length || list?.byteLength > 65536)) lists.push([listener, list]);
+    else listener(list);
+  });
   window.__droiddeckFeeds = self;
   return "installed";
 })()
 """
 HOLD = "/tmp/.dd-zram"
 FEED_PAUSE_MS = 15000
-RING_LIMIT = 512 << 10
+# The ring holds 26 MB. The game list, sent again whenever another computer with Steam comes or goes, takes 2 MB each time.
+RING_LIMIT = 16 << 20
 RING_LOUD_SECONDS = 600
 # What only a game's request carries: a floating keyboard, a full-screen one, an overlay page, a purchase to approve.
 GAME_REQUESTS = (b"bEnterDismissesKeyboard", b"m_pchExistingText", b"unRequestingAppID", b"checkout.steampowered.com")
@@ -2579,6 +2594,8 @@ class Helper:
         """While the session holds Steam's pages nothing here can ask them, and what the client sends them piles up."""
         if self.page is not None and os.path.exists(HOLD + ".quiet"):
             self.page.evaluate("window.__droiddeckFeeds.pause(%d)" % FEED_PAUSE_MS)
+            # All they hold goes to storage and comes back when the Steam menu opens, garbage included.
+            self.page.call("HeapProfiler.collectGarbage")
             os.unlink(HOLD + ".quiet")
             # The session holds them within a tick. A question asked in between would wait for as long as they are held.
             deadline = time.monotonic() + 8

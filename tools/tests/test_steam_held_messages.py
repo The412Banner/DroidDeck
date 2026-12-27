@@ -106,6 +106,7 @@ class HoldTest(unittest.TestCase):
         self.helper.sync_hold()
         self.assertIn("pause(", self.helper.page.evaluate.call_args[0][0])
         self.assertFalse(self.file(".quiet").exists())
+        self.helper.page.call.assert_called_once_with("HeapProfiler.collectGarbage")
 
 
 @unittest.skipUnless(shutil.which("node"), "needs node")
@@ -125,6 +126,26 @@ setTimeout(() => { seen.push(live.size); console.log(JSON.stringify(seen)); }, 6
         run = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(json.loads(run.stdout), [2, 2, 0, 1])
+
+    def test_game_lists_from_a_hold_wait_for_the_menu_and_keep_their_order(self):
+        script = """
+const window = globalThis, seen = [], big = new ArrayBuffer(70000), small = new ArrayBuffer(10);
+let send;
+const other = () => ({ unregister() {} });
+globalThis.SteamClient = { Apps: { RegisterForAppOverviewChanges: (listener) => { send = listener; } },
+  Downloads: { RegisterForDownloadOverview: other, RegisterForDownloadItems: other } };
+%s;
+SteamClient.Apps.RegisterForAppOverviewChanges((list) => seen.push(list.byteLength));
+const mark = (name) => seen.push(name);
+send(big);
+window.__droiddeckFeeds.pause(10, 200);
+send(small); mark("held"); send(big); send(small);
+setTimeout(mark, 100, "drawn");
+setTimeout(() => { mark("later"); send(big); console.log(JSON.stringify(seen)); }, 900);
+""" % LIVE["DOWNLOAD_FEEDS_JS"].strip()
+        run = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout), [70000, 10, "held", "drawn", 70000, 10, "later", 70000])
 
 
 if __name__ == "__main__":

@@ -1929,6 +1929,7 @@ case $mode in
             _dd_slept= _dd_sleep_from=
           fi
           [ -z "$_dd_slow" ] || return 0
+          [ "$_dd_game" = 1 ] || { _dd_loud=0; [ ! -e /tmp/.dd-zram.loud ] || rm -f /tmp/.dd-zram.loud; }
           if [ "$_dd_game" != 1 ] || [ "$_dd_focus" != 0 ] || [ -e /tmp/.dd-zram.hold ] || [ -e /tmp/.dd-zram.awake ] ||
              ! dd_game_focused 1; then
             _dd_sleep_from=
@@ -1953,10 +1954,14 @@ case $mode in
             _dd_sleep_from=
             return 0
           fi
-          # droiddeck-steam-compat: so much arrives for them that they would soon wake again. Try again in ten minutes.
+          # droiddeck-steam-compat: so much arrives for them that they would soon wake again. Wait a minute longer, and twice
+          # as long each time it happens again, up to ten minutes.
           if [ -e /tmp/.dd-zram.loud ]; then
             rm -f /tmp/.dd-zram.loud
-            _dd_sleep_from=$((SECONDS + 600 - ${DD_STEAM_SLEEP_AFTER:-60}))
+            _dd_loud=$((_dd_loud ? _dd_loud * 2 : 60))
+            [ "$_dd_loud" -le 600 ] || _dd_loud=600
+            _dd_sleep_from=$((SECONDS + _dd_loud - ${DD_STEAM_SLEEP_AFTER:-60}))
+            step "memory: too many messages for Steam's web helpers: next try in $_dd_loud s"
             return 0
           fi
           # droiddeck-steam-compat first stops what the client would keep sending them, and removes the file.
@@ -2074,7 +2079,7 @@ case $mode in
         _dd_rest=0 _dd_rest_until=0 _dd_rest_available=0
         _dd_game=0 _dd_launch_poll_until=0
         _dd_store_apps= _dd_store_from=0 _dd_store_step=0 _dd_store_pid= _dd_store_asked=-30 _dd_store_by= _dd_store_why= _dd_store_off= _dd_file=-1
-        _dd_slept= _dd_sleep_from= _dd_quiet= _dd_held= _dd_held_at=0 _dd_slow= _dd_resumed=
+        _dd_slept= _dd_sleep_from= _dd_quiet= _dd_held= _dd_held_at=0 _dd_slow= _dd_loud=0 _dd_resumed=
         rm -f /tmp/.dd-zram.asleep /tmp/.dd-zram.loud /tmp/.dd-zram.quiet
         while kill -0 "$dd_session_pid" 2>/dev/null; do
           dd_memory_tick

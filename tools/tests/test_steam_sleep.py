@@ -17,7 +17,7 @@ df() { printf 'header\n- - - %s\n' "${FREE:-9000000}"; }
 kill() { case $1 in -0) return "$GONE" ;; *) echo "$*" >> "$DIR/signals" ;; esac; }
 tr() { case $(command cat) in *) echo "--type=$TYPE" ;; esac; }
 DD_STEAM_SLEEP=1 DD_STEAM_CLIENT_ARCH= DD_STEAM_SLEEP_AFTER=0 FRONT=1 GONE=0 TYPE=renderer
-_dd_game=1 _dd_focus=0 _dd_reaper=7 _dd_store_pid= _dd_slept= _dd_sleep_from=0 _dd_quiet=0 _dd_held= _dd_held_at=0 _dd_slow= _dd_resumed=0
+_dd_game=1 _dd_focus=0 _dd_reaper=7 _dd_store_pid= _dd_slept= _dd_sleep_from=0 _dd_quiet=0 _dd_held= _dd_held_at=0 _dd_slow= _dd_loud=0 _dd_resumed=0
 '''
 
 
@@ -145,9 +145,25 @@ ls -A "$DIR" | grep -c asleep || :
 ''')
         self.assertEqual(out, ['0', '1'])
 
-    def test_stays_awake_for_ten_minutes_when_too_much_arrives_for_them(self):
+    def test_tries_again_after_the_usual_wait_when_too_much_arrives_for_them_once(self):
         out = self.run_shell('''
-SECONDS=0
+SECONDS=100 DD_STEAM_SLEEP_AFTER=60
+: > "$DIR/.dd-zram.loud"
+dd_steam_sleep
+SECONDS=159
+dd_steam_sleep
+ls -A "$DIR" | grep -cE "loud|quiet|asleep" || :
+SECONDS=161
+dd_steam_sleep
+rm "$DIR/.dd-zram.quiet"
+dd_steam_sleep
+ls -A "$DIR" | grep -c asleep || :
+''')
+        self.assertEqual(out, ['0', '1'])
+
+    def test_stays_awake_for_ten_minutes_when_too_much_arrives_for_them_again(self):
+        out = self.run_shell('''
+SECONDS=0 _dd_loud=480
 : > "$DIR/.dd-zram.loud"
 dd_steam_sleep
 SECONDS=590
