@@ -23,6 +23,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
+import com.droiddeck.launcher.session.SessionState
 import com.droiddeck.launcher.wayland.WaylandCompositor
 import kotlin.math.roundToInt
 
@@ -48,9 +49,11 @@ class Hexen internal constructor(
     root: FrameLayout,
     private val game: SurfaceView,
     private val hold: (Boolean) -> Unit,
+    val nss: Boolean = false,
 ) : DefaultLifecycleObserver {
+    internal var alternative: Hexen? = null
     private val context = game.context
-    private val prefs = context.getSharedPreferences("hexen", Context.MODE_PRIVATE)
+    private val prefs = context.getSharedPreferences(if (nss) "arm-nss" else "hexen", Context.MODE_PRIVATE)
     private val main = Handler(Looper.getMainLooper())
     private val thread = HandlerThread("HexEn capture")
     private val worker by lazy { thread.start(); Handler(thread.looper) }
@@ -83,9 +86,10 @@ class Hexen internal constructor(
     }
     /** The highest view this effect adds; anything that must cover the picture goes above it. */
     internal val top: View get() = stats
-    val hasNpu = HexenPack.supports(com.droiddeck.launcher.session.UpscaleComponent.npuArch())
+    private val arch = com.droiddeck.launcher.session.UpscaleComponent.npuArch()
+    val hasNpu = if (nss) arch == "v79" else HexenPack.supports(arch)
     val hasGpu = HexenPack.gpuSupported()
-    var gpu by mutableStateOf(!hasNpu || hasGpu && prefs.getBoolean("gpu", !HexenPack.ready(context, false)))
+    var gpu by mutableStateOf(!hasNpu || hasGpu && prefs.getBoolean("gpu", !nss && !HexenPack.ready(context, false)))
         private set
     var showStats by mutableStateOf(prefs.getBoolean("stats", false))
         private set
@@ -94,7 +98,7 @@ class Hexen internal constructor(
     var detail by mutableStateOf(hasDetail && prefs.getBoolean("detail", false))
         private set
 
-    private fun detailReady() = hasNpu && HexenPack.ready(context, false, true)
+    private fun detailReady() = !nss && hasNpu && HexenPack.ready(context, false, true)
 
     fun chooseDetail(value: Boolean) {
         if (gpu || !hasDetail || detail == value) return
@@ -117,7 +121,7 @@ class Hexen internal constructor(
         private set
     var split by mutableStateOf(prefs.getBoolean("split", false))
         private set
-    var strength by mutableStateOf(prefs.getInt("strength", 50).coerceIn(0, hexenStrengths.last()))
+    var strength by mutableStateOf(prefs.getInt("strength", if (nss) 100 else 50).coerceIn(0, hexenStrengths.last()))
         private set
     var status by mutableStateOf("")
         private set
@@ -153,10 +157,11 @@ class Hexen internal constructor(
 
     private fun updateStats() {
         stats.visibility = if (showStats && enabled && resumed) View.VISIBLE else View.GONE
-        stats.text = "HexEn  ·  $status"
+        stats.text = if (nss) "NSS  ·  $status" else "HexEn  ·  $status"
     }
 
     fun toggle() {
+        if (!enabled) alternative?.takeIf { it.enabled }?.toggle()
         enabled = !enabled
         prefs.edit().putBoolean("enabled", enabled).apply()
         refresh()
@@ -174,6 +179,16 @@ class Hexen internal constructor(
         if (gpu) refreshLighting()
     }
 
+    private val sample = object : Runnable {
+        private val times = FloatArray(1)
+        override fun run() {
+            val mode = if (!enabled) "off" else if (gpu) "gpu" else "npu"
+            val count = WaylandCompositor.nativeHudFrameTimes(times)
+            Log.i("NssPerf", "mode=$mode frames=$count at=${System.nanoTime()} split=$split strength=$strength")
+            main.postDelayed(this, 1000)
+        }
+    }
+
     // Output can move to another display with no capture scheduled (GPU Manual).
     private val surface = object : SurfaceHolder.Callback {
         override fun surfaceCreated(holder: SurfaceHolder) {
@@ -182,7 +197,11 @@ class Hexen internal constructor(
                 it.request()
             }
         }
-        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+            if (image.layoutParams.width == game.width && image.layoutParams.height == game.height) return
+            image.visibility = View.GONE
+            current?.request()
+        }
         override fun surfaceDestroyed(holder: SurfaceHolder) {
             image.visibility = View.GONE
             current?.holdOutput(false)
@@ -195,6 +214,7 @@ class Hexen internal constructor(
 
     override fun onResume(owner: LifecycleOwner) {
         resumed = true
+        if (nss && Log.isLoggable("NssPerf", Log.DEBUG)) main.post(sample)
         // The Detail pack can be installed while the session is in the background.
         hasDetail = detailReady()
         detail = hasDetail && prefs.getBoolean("detail", false)
@@ -202,6 +222,7 @@ class Hexen internal constructor(
     }
 
     override fun onPause(owner: LifecycleOwner) {
+        main.removeCallbacks(sample)
         resumed = false
         refresh()
     }
@@ -215,6 +236,14 @@ class Hexen internal constructor(
         if (thread.isAlive) thread.quitSafely()
     }
 
+    private fun pictureShown() = game.isShown && game.holder.surface.isValid && SessionState.running && !SessionState.stopRequested
+
+    /** The game is gone and Steam's closing screen is shown: nothing may cover it. */
+    internal fun hide() {
+        image.visibility = View.GONE
+        stats.visibility = View.GONE
+    }
+
     private fun refresh() {
         current?.let {
             current = null
@@ -225,7 +254,7 @@ class Hexen internal constructor(
         }
         status = ""
         if (enabled && resumed) {
-            status = context.getString(R.string.hexen_start)
+            status = context.getString(if (nss) R.string.nss_start else R.string.hexen_start)
             val stream = Stream()
             current = stream
             stream.holdOutput(game.holder.surface.isValid)
@@ -316,9 +345,12 @@ class Hexen internal constructor(
         private val timeout = Runnable { fail(R.string.hexen_timeout) }
 
         fun start() {
-            if (!HexenPack.ready(context, useGpu, useDetail)) return fail(R.string.hexen_missing)
+            if (nss) {
+                if (!NssPack.ready(context)) return fail(R.string.nss_missing)
+            } else if (!HexenPack.ready(context, useGpu, useDetail)) return fail(R.string.hexen_missing)
             bound = runCatching {
-                context.bindService(Intent(context, HexenService::class.java), this, Context.BIND_AUTO_CREATE)
+                val service = if (nss) NssService::class.java else HexenService::class.java
+                context.bindService(Intent(context, service), this, Context.BIND_AUTO_CREATE)
             }.getOrDefault(false)
             if (!bound) fail(R.string.hexen_error)
             else main.postDelayed(timeout, if (useGpu) 120000 else 15000)
@@ -374,8 +406,8 @@ class Hexen internal constructor(
 
         private fun next() {
             if (current !== this) return
-            if (!game.isShown || game.width < 1 || game.height < 1 || !game.holder.surface.isValid) {
-                image.visibility = View.GONE
+            if (!pictureShown() || game.width < 1 || game.height < 1) {
+                hide()
                 // Waiting for the picture to come back is not a stalled backend.
                 hidden = true
                 main.removeCallbacks(timeout)
@@ -384,14 +416,15 @@ class Hexen internal constructor(
             }
             if (hidden) {
                 hidden = false
+                updateStats()
                 main.postDelayed(timeout, if (warm) 5000 else if (useGpu) 120000 else 15000)
             }
-            val (w, h) = hexenSize(game.width, game.height, compact)
+            val (w, h) = if (nss) 1280 to 720 else hexenSize(game.width, game.height, compact)
             frameStart = android.os.SystemClock.uptimeMillis()
             val gain = strength / 100f
             val compare = split
-            val smooth = stabilize && !useGpu
-            val prefetch = !useGpu && !useDetail && warm && rate == 30
+            val smooth = stabilize && (nss || !useGpu)
+            val prefetch = (!useGpu || nss) && !useDetail && warm && rate == 30
             val interval = npuInterval(rate, modelTime, gameTime)
             worker.post {
                 if (current !== this) return@post
@@ -477,7 +510,7 @@ class Hexen internal constructor(
             image.y = game.y
             image.setImageBitmap(frame)
             // A frame that finishes after the picture left this display stays hidden.
-            image.visibility = if (game.isShown && game.holder.surface.isValid) View.VISIBLE else View.GONE
+            image.visibility = if (pictureShown()) View.VISIBLE else View.GONE
             frames++
             val now = System.nanoTime()
             val cost = (now - captureStart) / 1e6f
@@ -488,11 +521,11 @@ class Hexen internal constructor(
             }
             pathSum += cost
             modelTime = if (cold) graphTime else modelTime + .15f * (graphTime - modelTime)
-            if (useGpu || now - started >= 1_000_000_000L) {
+            if ((useGpu && !nss) || now - started >= 1_000_000_000L) {
                 val samples = WaylandCompositor.nativeHudFrameTimes(gameFrames).coerceIn(0, gameFrames.size.toLong()).toInt()
                 gameTime = if (samples == 0) 0f else gameFrames.sum() / samples
                 val fps = frames * 1e9 / (now - started)
-                status = if (useGpu && duty == 0) context.getString(R.string.hexen_manual_stats, graphTime.roundToInt())
+                status = if (useGpu && !nss && duty == 0) context.getString(R.string.hexen_manual_stats, graphTime.roundToInt())
                 else context.getString(R.string.hexen_stats, if (useGpu) "GPU" else "NPU", fps,
                     (elapsed / frames).roundToInt(), (pathSum / frames).roundToInt())
                 updateStats()
@@ -503,10 +536,12 @@ class Hexen internal constructor(
             }
             // Leave room for game rendering between long GPU submissions.
             // Idle time is intentional and must not trigger the watchdog.
-            if (showStats && Log.isLoggable("HexEnPerf", Log.DEBUG)) {
+            if (nss && Log.isLoggable("NssPerf", Log.DEBUG)) {
+                Log.i("NssPerf", "graph=$graphTime copy=${(captureEnd - captureStart) / 1e6f} path=$cost game=$gameTime at=$now")
+            } else if (showStats && Log.isLoggable("HexEnPerf", Log.DEBUG)) {
                 Log.i("HexEnPerf", "graph=$graphTime copy=${(captureEnd - captureStart) / 1e6f} path=$cost game=$gameTime at=$now")
             }
-            val interval = if (useGpu) lightingInterval(cost, duty) else npuInterval(rate, modelTime, gameTime)
+            val interval = if (useGpu && !nss) lightingInterval(cost, duty) else npuInterval(rate, modelTime, gameTime)
             waiting = true
             if (requested) {
                 requested = false

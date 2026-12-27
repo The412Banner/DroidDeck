@@ -105,6 +105,7 @@
         <uses-native-library android:name="libQnnHtpPrepare.so" android:required="false" />
         <uses-native-library android:name="libQnnSystem.so" android:required="false" />
         <service android:name=".HexenService" android:exported="false" android:process=":hexen" />
+        <service android:name=".NssService" android:exported="false" android:process=":armnss" />
         <service android:name=".HexenCompiler" android:exported="false" android:process=":hexenbuild" />
         <service android:name="com.droiddeck.launcher.npu.NpuUpscalerService"
             android:exported="false" android:process=":npu" />
