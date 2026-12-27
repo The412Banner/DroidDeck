@@ -139,7 +139,8 @@ jobs:
           # A Maven 429 fails every test class that needs the missing jar. The jars an attempt did get stay for the next.
           for wait in 60 180 0; do
             status=0
-            ./gradlew testReleaseUnitTest --console=plain --info --stacktrace -Drobolectric.logging=stderr -PskipRust=true -PunitTestsOnly=true -PndkVersion="$NDK_VERSION" "${mirror[@]}" 2>&1 | tee "$attempt_log" || status=$?
+            # A clean release compilation can exhaust the inherited 4 GiB Kotlin daemon heap.
+            ./gradlew testReleaseUnitTest -Pkotlin.daemon.jvmargs=-Xmx6144m --console=plain --info --stacktrace -Drobolectric.logging=stderr -PskipRust=true -PunitTestsOnly=true -PndkVersion="$NDK_VERSION" "${mirror[@]}" 2>&1 | tee "$attempt_log" || status=$?
             cat "$attempt_log" >> "$log"
             if [ "$status" = 0 ] || [ "$wait" = 0 ]; then
               exit "$status"
