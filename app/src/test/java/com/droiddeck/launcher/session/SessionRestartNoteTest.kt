@@ -27,4 +27,19 @@ class SessionRestartNoteTest {
     @Test fun aFolderWithoutAStartTimeSaysNothing() {
         assertNull(SessionArtifacts.restartNote(0L, started))
     }
+
+    @Test fun aRestartIsKnownEvenWhenTheClockWentBackWithIt() {
+        val note = SessionArtifacts.restartNote(started, started - 400 * 86_400_000L, 7, 8)
+        assertTrue(note!!.startsWith("The device itself restarted"))
+    }
+
+    @Test fun aClockMovedForwardIsNotTakenForARestart() {
+        val note = SessionArtifacts.restartNote(started, started + 20 * 60_000L, 7, 7)
+        assertTrue(note!!.startsWith("The device has not restarted"))
+    }
+
+    @Test fun aSessionWithoutABootNumberIsJudgedByTheClock() {
+        val note = SessionArtifacts.restartNote(started, started + 20 * 60_000L, null, 8)
+        assertTrue(note!!.startsWith("The device itself probably restarted"))
+    }
 }

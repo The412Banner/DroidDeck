@@ -2,6 +2,7 @@ package com.droiddeck.launcher.session
 
 import android.content.Context
 import android.util.Log
+import com.droiddeck.launcher.core.DeviceReport
 import com.droiddeck.launcher.core.LogRedactor
 import com.droiddeck.launcher.core.SessionLogCapture
 import com.droiddeck.launcher.runtime.LinuxRuntime
@@ -853,7 +854,9 @@ object SessionArtifacts {
                             "session died of a crash, the entry is in there unless the device rebooted.\n" +
                             (if (newest) exitReasons(context) else "")
                     )
-                    restartNote(File(dir, "device.txt").lastModified(), bootedAt())?.let { recoveryNote.appendText(it) }
+                    val report = File(dir, "device.txt")
+                    restartNote(report.lastModified(), bootedAt(), DeviceReport.bootNumber(report), DeviceReport.bootNumber(context))
+                        ?.let { recoveryNote.appendText(it) }
                     if (newest && lastExitForMemory(context, dir)) killedForMemory = true
                 }
                 if (cancelled() || !dir.isDirectory) continue
@@ -1047,7 +1050,16 @@ object SessionArtifacts {
 
     private fun bootedAt(): Long = System.currentTimeMillis() - android.os.SystemClock.elapsedRealtime()
 
-    internal fun restartNote(sessionStartedAt: Long, bootedAt: Long): String? {
+    internal fun restartNote(sessionStartedAt: Long, bootedAt: Long, sessionBoot: Int? = null, currentBoot: Int? = null): String? {
+        if (sessionBoot != null && currentBoot != null) {
+            return if (sessionBoot != currentBoot) {
+                "The device itself restarted after this session began (boot $sessionBoot then, boot $currentBoot now):\n" +
+                    "the whole system went down, so crash.log is the new boot's buffer and says nothing about the session.\n"
+            } else {
+                "The device has not restarted since this session began (boot $currentBoot):\n" +
+                    "only this app's processes ended, so crash.log and the exit records cover the end.\n"
+            }
+        }
         if (sessionStartedAt <= 0L) return null
         val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
         return if (bootedAt > sessionStartedAt + BOOT_CLOCK_SLACK_MS) {
