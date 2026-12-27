@@ -235,13 +235,14 @@ class SteamIpcPreloadTest(unittest.TestCase):
 
     def check_all(self, results, serving):
         """Both ends of every connection agree on what carries it. Returns the kinds."""
-        ours = {out[3]: out for out in results}
-        theirs = {line.split()[3]: line.split() for line in serving.stdout}
-        self.assertEqual(len(ours), len(results))
-        self.assertEqual(ours.keys(), theirs.keys())
-        for name, pair in ours.items():
-            self.check((pair, theirs[name]), pair[0])
-        return [pair[0] for pair in ours.values()]
+        def by_port_and_kind(end):
+            return end[3], end[0]
+        ours = sorted(results, key=by_port_and_kind)
+        theirs = sorted((line.split() for line in serving.stdout), key=by_port_and_kind)
+        self.assertEqual(len(ours), len(theirs))
+        for client, server in zip(ours, theirs):
+            self.check((client, server), client[0])
+        return [client[0] for client in ours]
 
     def test_both_ends_use_a_unix_socket_and_keep_their_tcp_names(self):
         for pair in self.talk([("call", None)] * 3 + [("hold", None)]):
