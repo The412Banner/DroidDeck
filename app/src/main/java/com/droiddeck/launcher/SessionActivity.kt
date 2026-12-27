@@ -317,6 +317,7 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
     private val guestKeysDown = mutableSetOf<Int>()
     private val guestButtonsDown = mutableMapOf<Int, Boolean>()
     private lateinit var surfaceView: SurfaceView
+    private var hexen: Hexen? = null
     private lateinit var sessionOverlay: ComposeView
     private lateinit var loading: LoadingState
     private lateinit var hud: DroidDeckHudHost
@@ -1403,6 +1404,9 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
             floodColor = it
             window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(it))
         }
+        if (android.os.Build.VERSION.SDK_INT >= 28 && HexenPack.deviceSupported()) {
+            hexen = Hexen(root, surfaceView, ::holdComposedOutput).also { lifecycle.addObserver(it) }
+        }
         sessionOverlay = createSessionOverlay()
         root.addView(object : FrameLayout(this) {
             override fun onResolvePointerIcon(event: MotionEvent, pointerIndex: Int): android.view.PointerIcon? =
@@ -2282,6 +2286,7 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
         val effectsTargets = screenEffectsTargetOptions()
         SessionDrawer(drawerOpen || (docked && drawerPinned), drawerPage, drawerControllerActive, onPageChange = { drawerPage = it }, docked = docked,
             backRequest = drawerBackRequests, onLayerChange = { drawerLayerOpen = it }, a = DrawerActions(
+            hexen = hexen,
             steam = SessionState.mode == SessionService.MODE_STEAM,
             desktop = SessionState.mode == SessionService.MODE_DESKTOP,
             systemPowerVr = com.droiddeck.launcher.gpu.SystemVulkanDriver.usesDefault(
@@ -7689,7 +7694,8 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
                 isFocusable = false
                 importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
             }
-            sessionRoot.addView(mask, sessionRoot.indexOfChild(surfaceView) + 1, FrameLayout.LayoutParams(0, 0))
+            val below = hexen?.let { sessionRoot.indexOfChild(it.top) } ?: sessionRoot.indexOfChild(surfaceView)
+            sessionRoot.addView(mask, below + 1, FrameLayout.LayoutParams(0, 0))
             surfaceView.addOnLayoutChangeListener(maskLayout)
             mirrorMask = mask
         }
