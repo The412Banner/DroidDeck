@@ -1,5 +1,6 @@
 package com.droiddeck.launcher.session
 
+import com.droiddeck.launcher.R
 import com.droiddeck.launcher.runtime.LinuxRuntime
 import com.droiddeck.launcher.runtime.NativeGuest
 import org.json.JSONArray
@@ -844,6 +845,22 @@ class ProtonExtrasTest {
         assertEquals(fresh, ProtonExtras.newestAsset(context, own) { null })
         assertEquals("a finished download still installs while GitHub refuses", fresh.tag, ProtonExtras.missing(context, own) { false })
         assertNull(ProtonExtras.newestAsset(context, tool("ge")) { null })
+    }
+
+    @Test
+    fun aBuildThatCannotBeFoundSaysWhetherGitHubAnswered() {
+        val context = RuntimeEnvironment.getApplication()
+        val ge = tool("ge")
+        val none = context.getString(R.string.pextra_no_release, ge.name, ge.arch)
+        val limited = context.getString(R.string.turnip_rate_limited)
+        val unreachable = context.getString(R.string.user_apps_github_unreachable, ge.name)
+
+        assertEquals(none, ProtonExtras.noBuild(context, ge, true, null))
+        assertEquals(limited, ProtonExtras.noBuild(context, ge, false, "api.github.com: HTTP 403"))
+        assertEquals(limited, ProtonExtras.noBuild(context, ge, false, "api.github.com: HTTP 429"))
+        assertEquals(unreachable, ProtonExtras.noBuild(context, ge, false, "api.github.com: HTTP 502"))
+        assertEquals(unreachable, ProtonExtras.noBuild(context, ge, false, "api.github.com: UnknownHostException"))
+        assertEquals(unreachable, ProtonExtras.noBuild(context, ge, false, null))
     }
 
     @Test

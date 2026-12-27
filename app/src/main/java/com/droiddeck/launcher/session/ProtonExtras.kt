@@ -477,6 +477,14 @@ object ProtonExtras {
         return pickAsset(tool, array).also { remember(context, tool, it) }
     }
 
+    internal fun noBuild(context: Context, tool: Tool, answered: Boolean, failure: String?): String = when {
+        answered -> context.getString(R.string.pextra_no_release, tool.name, tool.arch)
+        failure != null && RATE_LIMITED.containsMatchIn(failure) -> context.getString(R.string.turnip_rate_limited)
+        else -> context.getString(R.string.user_apps_github_unreachable, tool.name)
+    }
+
+    private val RATE_LIMITED = Regex("HTTP (403|429)\\b")
+
     /** Never a build older than the one the last check settled on. */
     private fun lastKnown(context: Context, tool: Tool): Asset? = synchronized(checkLock) {
         val latest = cachedLatest(context, tool)
@@ -525,7 +533,9 @@ object ProtonExtras {
 
     private fun prefetchNow(context: Context, tool: Tool, onProgress: (String, Int) -> Unit): String? {
         archiveRejected = false
-        val asset = newestAsset(context, tool) ?: return context.getString(R.string.pextra_no_release, tool.name, tool.arch)
+        var answered = false
+        val asset = newestAsset(context, tool) { releases(tool).also { answered = it != null } }
+            ?: return noBuild(context, tool, answered, Downloader.lastFailure())
         val downloads = File(context.filesDir, "proton-downloads").apply { mkdirs() }
         val archive = File(downloads, "${tool.id}-${asset.name}")
         removeSuperseded(downloads, tool, archive)
@@ -546,9 +556,10 @@ object ProtonExtras {
         cleanRemoved(toolsDir(context), cancelled)
         if (cancelled?.asBoolean == true) return context.getString(R.string.pextra_interrupted)
 
-        val asset = newestAsset(context, tool) { releases(tool, cancelled) }
+        var answered = false
+        val asset = newestAsset(context, tool) { releases(tool, cancelled).also { answered = it != null } }
         if (cancelled?.asBoolean == true) return context.getString(R.string.pextra_interrupted)
-        if (asset == null) return context.getString(R.string.pextra_no_release, tool.name, tool.arch)
+        if (asset == null) return noBuild(context, tool, answered, Downloader.lastFailure())
         val downloads = File(context.filesDir, "proton-downloads").apply { mkdirs() }
         val archive = File(downloads, "${tool.id}-${asset.name}")
         removeSuperseded(downloads, tool, archive)
