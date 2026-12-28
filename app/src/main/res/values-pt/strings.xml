@@ -5293,6 +5293,8 @@
     <string name="fx_fault_no_trash">Este armazenamento não tem lixeira</string>
     <string name="fx_fault_password">Senha incorreta ou ausente</string>
     <string name="fx_fault_damaged">O arquivo está danificado</string>
+    <string name="fx_fault_rar_locked">Arquivos RAR protegidos por senha não são compatíveis</string>
+    <string name="fx_fault_part_missing">Falta uma parte deste arquivo</string>
     <string name="fx_fault_linux">Instale o sistema Linux para abrir este tipo</string>
     <string name="fx_fault_unsupported">Tipo não compatível</string>
     <string name="fx_fault_other">Não deu certo</string>

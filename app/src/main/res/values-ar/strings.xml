@@ -5415,6 +5415,8 @@
     <string name="fx_fault_no_trash">لا توجد سلة مهملات في وحدة التخزين هذه</string>
     <string name="fx_fault_password">كلمة المرور خاطئة أو مفقودة</string>
     <string name="fx_fault_damaged">الملف تالف</string>
+    <string name="fx_fault_rar_locked">أرشيفات RAR المحمية بكلمة مرور غير مدعومة</string>
+    <string name="fx_fault_part_missing">أحد أجزاء هذا الأرشيف مفقود</string>
     <string name="fx_fault_linux">ثبِّت نظام Linux لفتح هذا النوع</string>
     <string name="fx_fault_unsupported">النوع غير مدعوم</string>
     <string name="fx_fault_other">لم تنجح العملية</string>

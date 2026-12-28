@@ -5292,6 +5292,8 @@
     <string name="fx_fault_no_trash">Ce stockage n\'a pas de corbeille</string>
     <string name="fx_fault_password">Mot de passe erroné ou manquant</string>
     <string name="fx_fault_damaged">Le fichier est endommagé</string>
+    <string name="fx_fault_rar_locked">Les archives RAR protégées par mot de passe ne sont pas prises en charge</string>
+    <string name="fx_fault_part_missing">Il manque une partie de cette archive</string>
     <string name="fx_fault_linux">Installez le système Linux pour ouvrir ce type</string>
     <string name="fx_fault_unsupported">Type non pris en charge</string>
     <string name="fx_fault_other">Échec de l\'opération</string>

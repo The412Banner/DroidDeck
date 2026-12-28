@@ -5255,6 +5255,8 @@
     <string name="fx_fault_no_trash">Denne lagringen har ingen papirkurv</string>
     <string name="fx_fault_password">Feil eller manglende passord</string>
     <string name="fx_fault_damaged">Filen er skadet</string>
+    <string name="fx_fault_rar_locked">Passordbeskyttede RAR-arkiver støttes ikke</string>
+    <string name="fx_fault_part_missing">En del av dette arkivet mangler</string>
     <string name="fx_fault_linux">Installer Linux-systemet for å åpne denne typen</string>
     <string name="fx_fault_unsupported">Typen støttes ikke</string>
     <string name="fx_fault_other">Det gikk ikke</string>

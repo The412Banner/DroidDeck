@@ -5335,6 +5335,8 @@
     <string name="fx_fault_no_trash">Toto úložiště nemá koš</string>
     <string name="fx_fault_password">Chybné nebo chybějící heslo</string>
     <string name="fx_fault_damaged">Soubor je poškozený</string>
+    <string name="fx_fault_rar_locked">Archivy RAR chráněné heslem nejsou podporovány</string>
+    <string name="fx_fault_part_missing">Chybí část tohoto archivu</string>
     <string name="fx_fault_linux">K otevření tohoto typu nainstalujte systém Linuxu</string>
     <string name="fx_fault_unsupported">Nepodporovaný typ</string>
     <string name="fx_fault_other">Nepodařilo se</string>

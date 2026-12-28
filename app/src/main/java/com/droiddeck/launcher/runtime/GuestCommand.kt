@@ -7,12 +7,14 @@ import com.droiddeck.launcher.session.OrphanReaper
 import com.droiddeck.launcher.session.SessionFiles
 import com.droiddeck.launcher.session.SessionPaths
 import java.io.File
+import java.io.IOException
+import java.io.OutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
 object GuestCommand {
     fun run(context: Context, argv: List<String>, fakeRoot: Boolean = false, logName: String? = null,
             linkDir: File? = null, extraBinds: List<String>? = null, fastPath: Boolean = false, cancelled: AtomicBoolean? = null,
-            redact: Regex? = null, appendLog: Boolean = false, onLine: (String) -> Unit): Int {
+            redact: Regex? = null, appendLog: Boolean = false, input: ((OutputStream) -> Unit)? = null, onLine: (String) -> Unit): Int {
         val log = logName?.let {
             try {
                 File(File(LinuxRuntime.logDir(context), SessionPaths.TOOLS_DIR).apply { mkdirs() }, "$it.log").let { file -> java.io.PrintWriter(java.io.FileOutputStream(file, appendLog).bufferedWriter()) }
@@ -20,7 +22,7 @@ object GuestCommand {
         }
         log?.println("== ${java.util.Date()} ${redacted(argv.joinToString(" "), redact)}")
         try {
-            return runLogged(context, argv, fakeRoot, linkDir, extraBinds, fastPath, cancelled) { line -> log?.println(redacted(line, redact)); log?.flush(); onLine(line) }
+            return runLogged(context, argv, fakeRoot, linkDir, extraBinds, fastPath, cancelled, input) { line -> log?.println(redacted(line, redact)); log?.flush(); onLine(line) }
         } finally {
             log?.close()
         }
@@ -29,7 +31,7 @@ object GuestCommand {
     internal fun redacted(text: String, redact: Regex?): String = redact?.replace(text, "<redacted>") ?: text
 
     private fun runLogged(context: Context, argv: List<String>, fakeRoot: Boolean, linkDir: File?, extraBinds: List<String>?,
-                          fastPath: Boolean, cancelled: AtomicBoolean?, onLine: (String) -> Unit): Int {
+                          fastPath: Boolean, cancelled: AtomicBoolean?, input: ((OutputStream) -> Unit)?, onLine: (String) -> Unit): Int {
         val root = LinuxRuntime.rootDir(context)
         LinuxRuntime.writeAccounts(context)
         SessionFiles.stage(context, root)
@@ -91,9 +93,18 @@ object GuestCommand {
                 }
             }, "guest-cancel").apply { isDaemon = true; start() }
         }
+        val feeder = input?.let { write ->
+            Thread({
+                try {
+                    process.outputStream.use(write)
+                } catch (_: IOException) {
+                    // The program stopped reading; its exit code says how that went.
+                }
+            }, "guest-input").apply { isDaemon = true; start() }
+        }
         try {
             process.inputStream.bufferedReader().useLines { lines -> lines.forEach(onLine) }
-            return process.waitFor()
+            return process.waitFor().also { feeder?.join() }
         } finally {
             watcher?.interrupt()
             OrphanReaper.release(pid)

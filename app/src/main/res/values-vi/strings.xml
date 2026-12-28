@@ -5225,6 +5225,8 @@
     <string name="fx_fault_no_trash">Bộ lưu trữ này không có thùng rác</string>
     <string name="fx_fault_password">Mật khẩu sai hoặc thiếu</string>
     <string name="fx_fault_damaged">Tệp bị hỏng</string>
+    <string name="fx_fault_rar_locked">Không hỗ trợ tệp nén RAR có mật khẩu</string>
+    <string name="fx_fault_part_missing">Thiếu một phần của tệp nén này</string>
     <string name="fx_fault_linux">Cài đặt hệ thống Linux để mở loại tệp này</string>
     <string name="fx_fault_unsupported">Loại tệp không được hỗ trợ</string>
     <string name="fx_fault_other">Không thành công</string>

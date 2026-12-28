@@ -5255,6 +5255,8 @@
     <string name="fx_fault_no_trash">Dette lager har ingen papirkurv</string>
     <string name="fx_fault_password">Forkert eller manglende adgangskode</string>
     <string name="fx_fault_damaged">Filen er beskadiget</string>
+    <string name="fx_fault_rar_locked">RAR-arkiver med adgangskode understøttes ikke</string>
+    <string name="fx_fault_part_missing">En del af dette arkiv mangler</string>
     <string name="fx_fault_linux">Installer Linux-systemet for at åbne denne type</string>
     <string name="fx_fault_unsupported">Typen understøttes ikke</string>
     <string name="fx_fault_other">Det lykkedes ikke</string>

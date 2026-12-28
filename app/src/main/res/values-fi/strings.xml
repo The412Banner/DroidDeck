@@ -5255,6 +5255,8 @@
     <string name="fx_fault_no_trash">Tässä tallennustilassa ei ole roskakoria</string>
     <string name="fx_fault_password">Väärä tai puuttuva salasana</string>
     <string name="fx_fault_damaged">Tiedosto on vioittunut</string>
+    <string name="fx_fault_rar_locked">Salasanalla suojattuja RAR-arkistoja ei tueta</string>
+    <string name="fx_fault_part_missing">Osa tästä arkistosta puuttuu</string>
     <string name="fx_fault_linux">Asenna Linux-järjestelmä, niin voit avata tämän tyypin</string>
     <string name="fx_fault_unsupported">Tyyppiä ei tueta</string>
     <string name="fx_fault_other">Ei onnistunut</string>

@@ -177,6 +177,8 @@ private fun PaneMessage(state: ExplorerState, tab: PaneTab, modifier: Modifier) 
             ReadProblem.MISSING -> R.string.fx_fault_missing
             ReadProblem.NEEDS_LINUX -> R.string.fx_fault_linux
             ReadProblem.NEEDS_PASSWORD, ReadProblem.WRONG_PASSWORD -> R.string.fx_archive_locked
+            ReadProblem.RAR_LOCKED -> R.string.fx_fault_rar_locked
+            ReadProblem.PART_MISSING -> R.string.fx_fault_part_missing
             ReadProblem.DAMAGED -> R.string.fx_fault_damaged
             ReadProblem.UNSUPPORTED -> R.string.fx_fault_unsupported
         }

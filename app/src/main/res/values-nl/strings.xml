@@ -5255,6 +5255,8 @@
     <string name="fx_fault_no_trash">Deze opslag heeft geen prullenbak</string>
     <string name="fx_fault_password">Wachtwoord onjuist of ontbreekt</string>
     <string name="fx_fault_damaged">Bestand is beschadigd</string>
+    <string name="fx_fault_rar_locked">RAR-archieven met een wachtwoord worden niet ondersteund</string>
+    <string name="fx_fault_part_missing">Een deel van dit archief ontbreekt</string>
     <string name="fx_fault_linux">Installeer het Linux-systeem om dit type te openen</string>
     <string name="fx_fault_unsupported">Type niet ondersteund</string>
     <string name="fx_fault_other">Niet gelukt</string>

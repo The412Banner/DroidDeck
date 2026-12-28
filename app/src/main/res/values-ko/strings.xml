@@ -5225,6 +5225,8 @@
     <string name="fx_fault_no_trash">이 저장소에는 휴지통이 없습니다</string>
     <string name="fx_fault_password">비밀번호가 틀렸거나 없습니다</string>
     <string name="fx_fault_damaged">파일이 손상되었습니다</string>
+    <string name="fx_fault_rar_locked">암호로 보호된 RAR 압축 파일은 지원되지 않습니다</string>
+    <string name="fx_fault_part_missing">이 압축 파일의 일부가 없습니다</string>
     <string name="fx_fault_linux">이 유형을 열려면 Linux 시스템을 설치하세요</string>
     <string name="fx_fault_unsupported">지원하지 않는 유형입니다</string>
     <string name="fx_fault_other">실패했습니다</string>

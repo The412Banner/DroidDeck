@@ -5225,6 +5225,8 @@
     <string name="fx_fault_no_trash">此存储没有回收站</string>
     <string name="fx_fault_password">密码错误或缺失</string>
     <string name="fx_fault_damaged">文件已损坏</string>
+    <string name="fx_fault_rar_locked">不支持带密码的 RAR 压缩包</string>
+    <string name="fx_fault_part_missing">缺少该压缩包的某个分卷</string>
     <string name="fx_fault_linux">安装 Linux 系统后才能打开此类型</string>
     <string name="fx_fault_unsupported">不支持该类型</string>
     <string name="fx_fault_other">操作失败</string>

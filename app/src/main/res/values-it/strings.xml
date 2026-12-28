@@ -5292,6 +5292,8 @@
     <string name="fx_fault_no_trash">Questa memoria non ha un cestino</string>
     <string name="fx_fault_password">Password errata o mancante</string>
     <string name="fx_fault_damaged">Il file è danneggiato</string>
+    <string name="fx_fault_rar_locked">Gli archivi RAR protetti da password non sono supportati</string>
+    <string name="fx_fault_part_missing">Manca una parte di questo archivio</string>
     <string name="fx_fault_linux">Installa il sistema Linux per aprire questo tipo</string>
     <string name="fx_fault_unsupported">Tipo non supportato</string>
     <string name="fx_fault_other">Operazione non riuscita</string>

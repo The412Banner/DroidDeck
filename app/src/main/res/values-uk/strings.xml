@@ -5335,6 +5335,8 @@
     <string name="fx_fault_no_trash">У цьому сховищі немає кошика</string>
     <string name="fx_fault_password">Неправильний або відсутній пароль</string>
     <string name="fx_fault_damaged">Файл пошкоджено</string>
+    <string name="fx_fault_rar_locked">RAR-архіви з паролем не підтримуються</string>
+    <string name="fx_fault_part_missing">Бракує частини цього архіву</string>
     <string name="fx_fault_linux">Встановіть систему Linux, щоб відкривати цей тип</string>
     <string name="fx_fault_unsupported">Тип не підтримується</string>
     <string name="fx_fault_other">Не вдалося</string>

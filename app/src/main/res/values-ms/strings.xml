@@ -5227,6 +5227,8 @@
     <string name="fx_fault_no_trash">Storan ini tiada tong sampah</string>
     <string name="fx_fault_password">Kata laluan salah atau tiada</string>
     <string name="fx_fault_damaged">Fail rosak</string>
+    <string name="fx_fault_rar_locked">Arkib RAR yang dilindungi kata laluan tidak disokong</string>
+    <string name="fx_fault_part_missing">Sebahagian arkib ini tiada</string>
     <string name="fx_fault_linux">Pasang sistem Linux untuk membuka jenis ini</string>
     <string name="fx_fault_unsupported">Jenis tidak disokong</string>
     <string name="fx_fault_other">Tidak berjaya</string>

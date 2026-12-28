@@ -5255,6 +5255,8 @@
     <string name="fx_fault_no_trash">Dieser Speicher hat keinen Papierkorb</string>
     <string name="fx_fault_password">Passwort falsch oder fehlt</string>
     <string name="fx_fault_damaged">Datei ist beschädigt</string>
+    <string name="fx_fault_rar_locked">Passwortgeschützte RAR-Archive werden nicht unterstützt</string>
+    <string name="fx_fault_part_missing">Ein Teil dieses Archivs fehlt</string>
     <string name="fx_fault_linux">Installiere das Linux-System, um diesen Typ zu öffnen</string>
     <string name="fx_fault_unsupported">Typ wird nicht unterstützt</string>
     <string name="fx_fault_other">Hat nicht geklappt</string>

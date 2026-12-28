@@ -5255,6 +5255,8 @@
     <string name="fx_fault_no_trash">Den här lagringen har ingen papperskorg</string>
     <string name="fx_fault_password">Fel eller saknat lösenord</string>
     <string name="fx_fault_damaged">Filen är skadad</string>
+    <string name="fx_fault_rar_locked">Lösenordsskyddade RAR-arkiv stöds inte</string>
+    <string name="fx_fault_part_missing">En del av det här arkivet saknas</string>
     <string name="fx_fault_linux">Installera Linux-systemet för att öppna den här typen</string>
     <string name="fx_fault_unsupported">Typen stöds inte</string>
     <string name="fx_fault_other">Det gick inte</string>

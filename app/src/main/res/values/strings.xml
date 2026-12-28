@@ -2488,6 +2488,8 @@
     <string name="fx_fault_no_trash">This storage has no trash</string>
     <string name="fx_fault_password">Wrong or missing password</string>
     <string name="fx_fault_damaged">File is damaged</string>
+    <string name="fx_fault_rar_locked">Password-protected RAR archives are not supported</string>
+    <string name="fx_fault_part_missing">A part of this archive is missing</string>
     <string name="fx_fault_linux">Install the Linux system to open this type</string>
     <string name="fx_fault_unsupported">Type not supported</string>
     <string name="fx_fault_other">Didn\'t work</string>

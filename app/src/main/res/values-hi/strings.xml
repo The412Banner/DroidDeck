@@ -5255,6 +5255,8 @@
     <string name="fx_fault_no_trash">इस स्टोरेज में ट्रैश नहीं है</string>
     <string name="fx_fault_password">पासवर्ड गलत है या नहीं दिया गया</string>
     <string name="fx_fault_damaged">फ़ाइल खराब है</string>
+    <string name="fx_fault_rar_locked">पासवर्ड वाले RAR संग्रह समर्थित नहीं हैं</string>
+    <string name="fx_fault_part_missing">इस संग्रह का एक भाग गायब है</string>
     <string name="fx_fault_linux">यह टाइप खोलने के लिए Linux सिस्टम इंस्टॉल करें</string>
     <string name="fx_fault_unsupported">यह टाइप समर्थित नहीं है</string>
     <string name="fx_fault_other">काम नहीं हुआ</string>

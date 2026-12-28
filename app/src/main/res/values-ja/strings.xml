@@ -5225,6 +5225,8 @@
     <string name="fx_fault_no_trash">このストレージにはゴミ箱がありません</string>
     <string name="fx_fault_password">パスワードが違うか、未入力です</string>
     <string name="fx_fault_damaged">ファイルが破損しています</string>
+    <string name="fx_fault_rar_locked">パスワード付きのRARアーカイブには対応していません</string>
+    <string name="fx_fault_part_missing">このアーカイブの一部がありません</string>
     <string name="fx_fault_linux">この種類を開くには Linux システムをインストールしてください</string>
     <string name="fx_fault_unsupported">対応していない種類です</string>
     <string name="fx_fault_other">失敗しました</string>

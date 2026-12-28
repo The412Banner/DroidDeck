@@ -74,15 +74,18 @@ internal enum class ArchiveFormat(val suffixes: List<String>) {
     companion object {
         private val FIRST_PART = Regex("[.]0*1$")
         private val RAR_PART = Regex("[.]part[0-9]+[.]rar$", RegexOption.IGNORE_CASE)
+        /** The volumes after x.rar in the old naming. Higher letters are taken by split zips and console ROMs. */
+        private val RAR_VOLUME = Regex("(?<=.)[.][rs][0-9]{2}$", RegexOption.IGNORE_CASE)
 
         fun of(name: String): ArchiveFormat? {
             val base = name.lowercase().replace(FIRST_PART, "")
+            if (RAR_VOLUME.containsMatchIn(base)) return RAR
             return entries.firstOrNull { format -> format.suffixes.any { base.length > it.length + 1 && base.endsWith(".$it") } }
         }
 
         /** What a folder made from this archive is called. */
         fun baseName(name: String): String {
-            val plain = name.replace(FIRST_PART, "").replace(RAR_PART, ".rar")
+            val plain = name.replace(FIRST_PART, "").replace(RAR_PART, ".rar").replace(RAR_VOLUME, ".rar")
             val suffix = entries.flatMap { it.suffixes }.filter { plain.lowercase().endsWith(".$it") }.maxByOrNull { it.length } ?: return plain
             return plain.dropLast(suffix.length + 1).ifBlank { plain }
         }
@@ -103,7 +106,7 @@ internal data class ArchiveItem(
 )
 
 internal class ArchiveException(val reason: Reason, detail: String? = null, cause: Throwable? = null) : IOException(detail ?: reason.name, cause) {
-    enum class Reason { PASSWORD_NEEDED, WRONG_PASSWORD, NEEDS_LINUX, UNSUPPORTED, DAMAGED }
+    enum class Reason { PASSWORD_NEEDED, WRONG_PASSWORD, LOCKED_RAR, MISSING_PART, NEEDS_LINUX, UNSUPPORTED, DAMAGED }
 }
 
 /** What reading or writing an archive asks of the task running it. */
@@ -539,7 +542,9 @@ internal object Archives {
         return String(raw, Charsets.ISO_8859_1)
     }
 
-    private fun bsdtar(context: Context, args: List<String>, archive: File, writable: File?, host: ArchiveHost?, onLine: (String) -> Unit): Int {
+    private fun bsdtar(
+        context: Context, args: List<String>, archive: File, writable: File?, host: ArchiveHost?, feed: RarSet.Feed?, onLine: (String) -> Unit,
+    ): Int {
         if (!LinuxRuntime.isInstalled(context)) throw ArchiveException(ArchiveException.Reason.NEEDS_LINUX)
         val stop = AtomicBoolean(false)
         val full = AtomicBoolean(false)
@@ -563,7 +568,7 @@ internal object Archives {
         val code = try {
             GuestCommand.run(
                 context, listOf("/usr/bin/bsdtar") + args, logName = "files-archive",
-                extraBinds = binds.ifEmpty { null }, fastPath = true, cancelled = stop,
+                extraBinds = binds.ifEmpty { null }, fastPath = true, cancelled = stop, input = feed?.let { it::into },
             ) { line ->
                 try {
                     host?.checkpoint()
@@ -577,6 +582,7 @@ internal object Archives {
         }
         host?.checkpoint()
         if (full.get()) throw FileFaultException(FileFault.NO_SPACE)
+        feed?.failure?.let { throw it }
         return code
     }
 
@@ -588,31 +594,42 @@ internal object Archives {
     }
 
     private fun guestList(context: Context, archive: File): List<ArchiveItem> {
+        val rar = rarSet(archive)
         val out = ArrayList<ArchiveItem>()
         var last = ""
-        val code = bsdtar(context, listOf("-tvf", archive.absolutePath), archive, null, null) { line ->
+        val code = bsdtar(context, listOf("-tvf", source(archive, rar)), archive, null, null, feed(rar)) { line ->
             val item = parseListed(line)
             if (item != null) out += item else last = line
         }
-        if (code != 0) throw guestFailure(last)
+        if (code != 0) throw guestFailure(last, rar)
         return out
     }
 
-    private fun guestFailure(message: String): ArchiveException {
+    private fun rarSet(archive: File): RarSet? = if (formatOf(archive) == ArchiveFormat.RAR) RarSet.of(archive) else null
+
+    /** bsdtar takes one file, so a set in parts goes through its standard input. */
+    private fun source(archive: File, rar: RarSet?): String = if (rar != null && rar.parts.size > 1) "-" else archive.absolutePath
+
+    private fun feed(rar: RarSet?): RarSet.Feed? = rar?.takeIf { it.parts.size > 1 }?.feed()
+
+    private fun guestFailure(message: String, rar: RarSet?): ArchiveException {
+        // libarchive reports locked rar data as whatever the undecrypted bytes look like to it.
+        if (rar?.locked == true) return ArchiveException(ArchiveException.Reason.LOCKED_RAR, message.ifBlank { null })
         val locked = message.contains("passphrase", true) || message.contains("encrypt", true)
         return ArchiveException(if (locked) ArchiveException.Reason.UNSUPPORTED else ArchiveException.Reason.DAMAGED, message.ifBlank { null })
     }
 
     private fun guestExtract(context: Context, archive: File, dest: File, pick: Set<String>?, base: String, host: ArchiveHost) {
+        val rar = rarSet(archive)
         val staging = Files.createTempDirectory(dest.toPath(), ".droiddeck-unpack-").toFile()
         try {
             var last = ""
             val names = pick.orEmpty().map { path -> path.replace(PATTERN_CHARS) { "\\" + it.value } }
-            val args = listOf("-xvf", archive.absolutePath, "-C", staging.absolutePath) + if (names.isEmpty()) emptyList() else listOf("--") + names
-            val code = bsdtar(context, args, archive, staging, host) { line ->
+            val args = listOf("-xvf", source(archive, rar), "-C", staging.absolutePath) + if (names.isEmpty()) emptyList() else listOf("--") + names
+            val code = bsdtar(context, args, archive, staging, host, feed(rar)) { line ->
                 if (line.startsWith("x ")) host.onItem(line.substringAfterLast('/').removePrefix("x ")) else last = line
             }
-            if (code != 0) throw guestFailure(last)
+            if (code != 0) throw guestFailure(last, rar)
             publish(staging, staging, dest, base.trim('/'), host)
         } finally {
             FileOps.delete(staging)

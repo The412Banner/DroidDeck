@@ -23,6 +23,8 @@ internal enum class FileFault(@StringRes val text: Int) {
     ITSELF(R.string.fx_fault_itself),
     NO_TRASH(R.string.fx_fault_no_trash),
     PASSWORD(R.string.fx_fault_password),
+    RAR_LOCKED(R.string.fx_fault_rar_locked),
+    PART_MISSING(R.string.fx_fault_part_missing),
     DAMAGED(R.string.fx_fault_damaged),
     NEEDS_LINUX(R.string.fx_fault_linux),
     UNSUPPORTED(R.string.fx_fault_unsupported),
@@ -32,6 +34,8 @@ internal enum class FileFault(@StringRes val text: Int) {
         fun of(error: Throwable): FileFault {
             if (error is ArchiveException) return when (error.reason) {
                 ArchiveException.Reason.PASSWORD_NEEDED, ArchiveException.Reason.WRONG_PASSWORD -> PASSWORD
+                ArchiveException.Reason.LOCKED_RAR -> RAR_LOCKED
+                ArchiveException.Reason.MISSING_PART -> PART_MISSING
                 ArchiveException.Reason.NEEDS_LINUX -> NEEDS_LINUX
                 ArchiveException.Reason.UNSUPPORTED -> UNSUPPORTED
                 ArchiveException.Reason.DAMAGED -> DAMAGED

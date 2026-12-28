@@ -5228,6 +5228,8 @@
     <string name="fx_fault_no_trash">Penyimpanan ini tidak punya Sampah</string>
     <string name="fx_fault_password">Kata sandi salah atau kosong</string>
     <string name="fx_fault_damaged">File rusak</string>
+    <string name="fx_fault_rar_locked">Arsip RAR yang dilindungi sandi tidak didukung</string>
+    <string name="fx_fault_part_missing">Salah satu bagian arsip ini tidak ada</string>
     <string name="fx_fault_linux">Instal sistem Linux untuk membuka jenis ini</string>
     <string name="fx_fault_unsupported">Jenis tidak didukung</string>
     <string name="fx_fault_other">Tidak berhasil</string>

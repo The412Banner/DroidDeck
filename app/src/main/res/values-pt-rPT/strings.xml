@@ -5291,6 +5291,8 @@
     <string name="fx_fault_no_trash">Este armazenamento não tem lixo</string>
     <string name="fx_fault_password">Palavra-passe errada ou em falta</string>
     <string name="fx_fault_damaged">O ficheiro está danificado</string>
+    <string name="fx_fault_rar_locked">Os arquivos RAR protegidos por palavra-passe não são suportados</string>
+    <string name="fx_fault_part_missing">Falta uma parte deste arquivo</string>
     <string name="fx_fault_linux">Instale o sistema Linux para abrir este tipo</string>
     <string name="fx_fault_unsupported">Tipo não suportado</string>
     <string name="fx_fault_other">Não resultou</string>

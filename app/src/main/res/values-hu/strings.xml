@@ -5255,6 +5255,8 @@
     <string name="fx_fault_no_trash">Ezen a tárhelyen nincs Kuka</string>
     <string name="fx_fault_password">Hibás vagy hiányzó jelszó</string>
     <string name="fx_fault_damaged">A fájl sérült</string>
+    <string name="fx_fault_rar_locked">A jelszóval védett RAR archívumok nem támogatottak</string>
+    <string name="fx_fault_part_missing">Az archívum egyik része hiányzik</string>
     <string name="fx_fault_linux">Telepítse a Linux-rendszert ennek a típusnak a megnyitásához</string>
     <string name="fx_fault_unsupported">Nem támogatott típus</string>
     <string name="fx_fault_other">Nem sikerült</string>

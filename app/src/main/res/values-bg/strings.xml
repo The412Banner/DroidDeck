@@ -5255,6 +5255,8 @@
     <string name="fx_fault_no_trash">Това хранилище няма кошче</string>
     <string name="fx_fault_password">Грешна или липсваща парола</string>
     <string name="fx_fault_damaged">Файлът е повреден</string>
+    <string name="fx_fault_rar_locked">RAR архиви с парола не се поддържат</string>
+    <string name="fx_fault_part_missing">Липсва част от този архив</string>
     <string name="fx_fault_linux">Инсталирайте системата на Linux, за да отворите този тип</string>
     <string name="fx_fault_unsupported">Неподдържан тип</string>
     <string name="fx_fault_other">Не се получи</string>

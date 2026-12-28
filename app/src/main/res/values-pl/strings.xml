@@ -5335,6 +5335,8 @@
     <string name="fx_fault_no_trash">Ta pamięć nie ma kosza</string>
     <string name="fx_fault_password">Błędne lub brakujące hasło</string>
     <string name="fx_fault_damaged">Plik jest uszkodzony</string>
+    <string name="fx_fault_rar_locked">Archiwa RAR chronione hasłem nie są obsługiwane</string>
+    <string name="fx_fault_part_missing">Brakuje części tego archiwum</string>
     <string name="fx_fault_linux">Zainstaluj system Linux, aby otwierać ten typ</string>
     <string name="fx_fault_unsupported">Nieobsługiwany typ</string>
     <string name="fx_fault_other">Nie udało się</string>

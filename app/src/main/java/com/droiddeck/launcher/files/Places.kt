@@ -72,7 +72,7 @@ internal fun rootOf(context: Context, dir: File): File {
     return generateSequence(dir) { it.parentFile }.firstOrNull { it == own || runCatching { it.canonicalPath == own.canonicalPath }.getOrDefault(false) } ?: dir
 }
 
-internal enum class ReadProblem { NEEDS_ALL_FILES, PROTECTED, UNREADABLE, MISSING, NEEDS_LINUX, NEEDS_PASSWORD, WRONG_PASSWORD, DAMAGED, UNSUPPORTED }
+internal enum class ReadProblem { NEEDS_ALL_FILES, PROTECTED, UNREADABLE, MISSING, NEEDS_LINUX, NEEDS_PASSWORD, WRONG_PASSWORD, RAR_LOCKED, PART_MISSING, DAMAGED, UNSUPPORTED }
 
 internal class Listing(val entries: List<FileEntry>, val problem: ReadProblem? = null)
 
@@ -123,6 +123,8 @@ internal object PlaceReader {
         Listing(emptyList(), when (e.reason) {
             ArchiveException.Reason.PASSWORD_NEEDED -> ReadProblem.NEEDS_PASSWORD
             ArchiveException.Reason.WRONG_PASSWORD -> ReadProblem.WRONG_PASSWORD
+            ArchiveException.Reason.LOCKED_RAR -> ReadProblem.RAR_LOCKED
+            ArchiveException.Reason.MISSING_PART -> ReadProblem.PART_MISSING
             ArchiveException.Reason.NEEDS_LINUX -> ReadProblem.NEEDS_LINUX
             ArchiveException.Reason.UNSUPPORTED -> ReadProblem.UNSUPPORTED
             ArchiveException.Reason.DAMAGED -> ReadProblem.DAMAGED

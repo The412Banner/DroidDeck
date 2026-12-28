@@ -5255,6 +5255,8 @@
     <string name="fx_fault_no_trash">Αυτός ο αποθηκευτικός χώρος δεν έχει κάδο</string>
     <string name="fx_fault_password">Λάθος ή κενός κωδικός πρόσβασης</string>
     <string name="fx_fault_damaged">Το αρχείο είναι κατεστραμμένο</string>
+    <string name="fx_fault_rar_locked">Τα αρχεία RAR με κωδικό πρόσβασης δεν υποστηρίζονται</string>
+    <string name="fx_fault_part_missing">Λείπει ένα τμήμα αυτού του αρχείου</string>
     <string name="fx_fault_linux">Εγκαταστήστε το σύστημα Linux για να ανοίξετε αυτόν τον τύπο</string>
     <string name="fx_fault_unsupported">Ο τύπος δεν υποστηρίζεται</string>
     <string name="fx_fault_other">Δεν πέτυχε</string>

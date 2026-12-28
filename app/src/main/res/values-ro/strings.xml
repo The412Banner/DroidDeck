@@ -5295,6 +5295,8 @@
     <string name="fx_fault_no_trash">Această stocare nu are coș de gunoi</string>
     <string name="fx_fault_password">Parolă greșită sau lipsă</string>
     <string name="fx_fault_damaged">Fișierul este deteriorat</string>
+    <string name="fx_fault_rar_locked">Arhivele RAR protejate cu parolă nu sunt acceptate</string>
+    <string name="fx_fault_part_missing">Lipsește o parte din această arhivă</string>
     <string name="fx_fault_linux">Instalează sistemul Linux pentru a deschide acest tip</string>
     <string name="fx_fault_unsupported">Tip neacceptat</string>
     <string name="fx_fault_other">Nu a reușit</string>

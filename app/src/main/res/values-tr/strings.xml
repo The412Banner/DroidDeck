@@ -5255,6 +5255,8 @@
     <string name="fx_fault_no_trash">Bu depolama alanında çöp kutusu yok</string>
     <string name="fx_fault_password">Parola yanlış veya eksik</string>
     <string name="fx_fault_damaged">Dosya hasarlı</string>
+    <string name="fx_fault_rar_locked">Parola korumalı RAR arşivleri desteklenmiyor</string>
+    <string name="fx_fault_part_missing">Bu arşivin bir parçası eksik</string>
     <string name="fx_fault_linux">Bu türü açmak için Linux sistemini yükleyin</string>
     <string name="fx_fault_unsupported">Tür desteklenmiyor</string>
     <string name="fx_fault_other">İşlem başarısız</string>

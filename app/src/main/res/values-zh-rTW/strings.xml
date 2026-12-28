@@ -5225,6 +5225,8 @@
     <string name="fx_fault_no_trash">此儲存空間沒有垃圾桶</string>
     <string name="fx_fault_password">密碼錯誤或未輸入</string>
     <string name="fx_fault_damaged">檔案已損毀</string>
+    <string name="fx_fault_rar_locked">不支援有密碼保護的 RAR 壓縮檔</string>
+    <string name="fx_fault_part_missing">缺少此壓縮檔的其中一個分割檔</string>
     <string name="fx_fault_linux">安裝 Linux 系統後才能開啟此類型</string>
     <string name="fx_fault_unsupported">不支援此類型</string>
     <string name="fx_fault_other">操作失敗</string>

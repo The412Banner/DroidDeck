@@ -5225,6 +5225,8 @@
     <string name="fx_fault_no_trash">พื้นที่จัดเก็บนี้ไม่มีถังขยะ</string>
     <string name="fx_fault_password">รหัสผ่านไม่ถูกต้องหรือไม่ได้ใส่</string>
     <string name="fx_fault_damaged">ไฟล์เสียหาย</string>
+    <string name="fx_fault_rar_locked">ไม่รองรับไฟล์ RAR ที่มีรหัสผ่าน</string>
+    <string name="fx_fault_part_missing">ไฟล์เก็บถาวรนี้ขาดบางส่วน</string>
     <string name="fx_fault_linux">ติดตั้งระบบ Linux เพื่อเปิดไฟล์ประเภทนี้</string>
     <string name="fx_fault_unsupported">ไม่รองรับประเภทนี้</string>
     <string name="fx_fault_other">ไม่สำเร็จ</string>
