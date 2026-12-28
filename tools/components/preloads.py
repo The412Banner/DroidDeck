@@ -230,7 +230,7 @@ def restore(root=ROOT):
                 print('Snapshot origin is unavailable; rebuilding without trusting the snapshot.')
                 matching = dict.fromkeys(INPUTS, False)
     if any(matching.values()):
-        url = (f"https://github.com/Droid-Deck/DroidDeck-Components/releases/download/"
+        url = (f"https://github.com/The412Banner/droiddeck-backup/releases/download/"
                f"preloads-{data['archive_sha256']}/preloads.tar.gz")
         try:
             with urllib.request.urlopen(url, timeout=60) as response:
