@@ -81,7 +81,7 @@ LsfgChain::LsfgChain(const Device& device, const LsfgShaders& shaders, VkExtent2
         const bool first = i == LSFG_FIRST_DELTA_LEVEL;
         delta[index] = LsfgDelta(device, shaders, resources, descriptor_pool,
                                  alpha[level].Outputs(), beta.Output(level),
-                                 first ? nullptr : &gamma[i - 1].Output(),
+                                 &gamma[i - 1].Output(),
                                  first ? nullptr : &delta[index - 1].Output1(),
                                  first ? nullptr : &delta[index - 1].Output2());
         if (!delta[index].Valid()) return;

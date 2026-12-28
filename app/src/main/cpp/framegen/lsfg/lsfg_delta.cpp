@@ -118,7 +118,7 @@ LsfgDelta::LsfgDelta(const Device& device, const LsfgShaders& shaders, LsfgResou
     for (size_t slot = 0; slot < LSFG_GENERATION_SLOTS; ++slot) {
         Generation& pass = generations[slot];
         const VkBuffer buffer =
-            resources.GetBuffer(LsfgSlotTimestamp(slot), false, previous_gamma == nullptr);
+            resources.GetBuffer(LsfgSlotTimestamp(slot), false, previous1 == nullptr);
 
         for (size_t i = 0; i < LSFG_HISTORY_SLOTS; ++i) {
             pass.first_descriptor_sets[i] = sets[next++];
@@ -140,7 +140,7 @@ LsfgDelta::LsfgDelta(const Device& device, const LsfgShaders& shaders, LsfgResou
                 .AddSampler(edge_sampler)
                 .AddSampledImages((*inputs)[(i + 2) % LSFG_HISTORY_SLOTS])
                 .AddSampledImages((*inputs)[i % LSFG_HISTORY_SLOTS])
-                .AddSampledImage(previous_gamma_image)
+                .AddSampledImage(previous1_image)
                 .AddStorageImages(temp1)
                 .Build(device);
             LsfgDescriptorWriter(pass.sixth_descriptor_sets[i])
@@ -176,7 +176,7 @@ LsfgDelta::LsfgDelta(const Device& device, const LsfgShaders& shaders, LsfgResou
             .AddSampler(sampler)
             .AddSampler(edge_sampler)
             .AddSampledImages(temp2)
-            .AddSampledImage(previous_gamma_image)
+            .AddSampledImage(previous1_image)
             .AddSampledImage(*flow_input)
             .AddStorageImage(out_image1)
             .Build(device);
@@ -215,7 +215,7 @@ void LsfgDelta::PushStepBarriers(LsfgBarriers& barriers, uint64_t frame_count, s
     case 0:
         barriers.WriteToReadAll((*inputs)[previous_history])
             .WriteToReadAll((*inputs)[history])
-            .WriteToRead(previous_gamma)
+            .WriteToRead(previous1)
             .ReadToWriteAll(temp1);
         break;
     case 1:
@@ -229,7 +229,7 @@ void LsfgDelta::PushStepBarriers(LsfgBarriers& barriers, uint64_t frame_count, s
         break;
     case 4:
         barriers.WriteToReadAll(temp2)
-            .WriteToRead(previous_gamma)
+            .WriteToRead(previous1)
             .WriteToRead(*flow_input)
             .ReadToWrite(out_image1);
         break;
