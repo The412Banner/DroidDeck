@@ -651,6 +651,8 @@ move_game_memory() (
   # One stop shows as one late frame at most. Each reads the memory map of the game, so short ones move next to nothing.
   # From here "maps" is that of this process only, also when another one gets its number.
   cd "/proc/$1/" || exit 0
+  # An X server a game started has the frames of that game.
+  ! { IFS= read -r _p < comm; } 2>/dev/null || [ "$_p" != Xwayland ] || exit 0
   _left=1024 _moved='moved ([0-9]+) MB'
   for _n in 1 2 3 4 5 6 7 8; do
     [ ! -e /tmp/.dd-zram.store.end ] && [ "$_left" -gt 0 ] && [ -e maps ] || break
@@ -1821,9 +1823,18 @@ case $mode in
           done
           return 1
         }
+        # Whether $1 is the X server of Steam's own display. Only with a second display for games is that one behind them;
+        # on a desktop, or where the displays are not known, a game's frames may go through it.
+        dd_steam_display() {
+          local _program _display=
+          [ "${DD_DESKTOP:-}" != 1 ] && [ -n "${DISPLAY:-}" ] && [ -n "${STEAM_GAME_DISPLAY_0:-}" ] &&
+            [ "$STEAM_GAME_DISPLAY_0" != "$DISPLAY" ] || return 1
+          { IFS= read -r -d '' _program && IFS= read -r -d '' _display; } 2>/dev/null < "/proc/$1/cmdline"
+          [ "$_display" = "$DISPLAY" ]
+        }
         # Which processes of the session have memory that a game leaves unused, by the first 15 letters of their names. Not
-        # the game, gamescope or sound, nor Xwayland and wineserver, which a frame of the game waits for. Steam comes last:
-        # it reads the controllers.
+        # the game, gamescope or sound, nor the game's X server and wineserver, which a frame of the game waits for. Steam
+        # comes last: it reads the controllers.
         dd_store_list() {
           local _p _name _steam=() _rest=()
           _helpers=() _dd_store_names=()
@@ -1838,6 +1849,7 @@ case $mode in
               steam) _steam+=("$_p") ;;
               steam.exe|explorer.exe|services.exe|winedevice.exe|plugplay.exe|svchost.exe|rpcss.exe|\
               UnityCrashHandl|crashpad_handle|python3|cmd.exe|conhost.exe) _rest+=("$_p") ;;
+              Xwayland) dd_steam_display "$_p" || continue; _rest+=("$_p") ;;
               *) continue ;;
             esac
             _dd_store_names[$_p]=$_name
@@ -1935,6 +1947,7 @@ case $mode in
                 _i=$((_i + 1))
                 # It may have started another program since.
                 { IFS= read -r _name < "/proc/$_p/comm"; } 2>/dev/null && [ "$_name" = "${_dd_store_names[$_p]}" ] || continue
+                [ "$_name" != Xwayland ] || dd_steam_display "$_p" || continue
                 # Chromium's zygotes never answer, and each one asked costs seconds.
                 ! grep -qsa -e --type=zygote "/proc/$_p/cmdline" || continue
                 # How many ms a stop may take. Steam passes the controllers on, and has too many threads for less.

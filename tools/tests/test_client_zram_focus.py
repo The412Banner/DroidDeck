@@ -145,7 +145,7 @@ run() { for NOW in $(seq "$1" "$2"); do dd_memory_tick; done; }
 
     def tick(self, body):
         functions = '\n'.join(function_source(name) for name in (
-            'dd_memory_need', 'dd_memory_relieve', 'dd_memory_note', 'dd_client_readback', 'dd_store_strained', 'dd_store_end', 'dd_front_known', 'dd_of_front', 'dd_store_list', 'dd_client_store', 'dd_heavy_store', 'dd_memory_scan_due', 'dd_memory_tick',
+            'dd_memory_need', 'dd_memory_relieve', 'dd_memory_note', 'dd_client_readback', 'dd_store_strained', 'dd_store_end', 'dd_front_known', 'dd_of_front', 'dd_steam_display', 'dd_store_list', 'dd_client_store', 'dd_heavy_store', 'dd_memory_scan_due', 'dd_memory_tick',
             'dd_largest_first', 'dd_trim_group'))
         with tempfile.TemporaryDirectory() as tmp:
             script = (functions + self.TICK + body).replace('/tmp/.dd-zram', tmp + '/ctl')
@@ -283,7 +283,7 @@ available=4000 apps=" 413150" swap=64
     def store(self, body, tool=MOVE, mode=0o755, helpers=(10, 12), zygotes=(), others=()):
         functions = '\n'.join(function_source(name) for name in (
             'dd_memory_need', 'dd_memory_relieve', 'dd_memory_note', 'dd_client_readback', 'dd_memory_scan_due', 'dd_memory_tick',
-            'dd_largest_first', 'dd_trim_group', 'dd_store_strained', 'dd_store_end', 'dd_front_known', 'dd_of_front', 'dd_store_list', 'dd_client_store', 'dd_heavy_store')) + '\n' + top_function('move_game_memory', ')')
+            'dd_largest_first', 'dd_trim_group', 'dd_store_strained', 'dd_store_end', 'dd_front_known', 'dd_of_front', 'dd_steam_display', 'dd_store_list', 'dd_client_store', 'dd_heavy_store')) + '\n' + top_function('move_game_memory', ')')
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for pid, name in {10: 'steam', 11: 'steam', 12: 'steam', 20: 'services.exe', 21: 'Game.exe', 22: 'gamescope-wl'}.items():
@@ -336,6 +336,31 @@ available=4000 apps=" 413150" swap=64
         behind = ('dd_zram_scan() { _dd_game=$game _dd_pids=(10 11 12 20) _dd_client=(10 11 12) _dd_others=(21 22) _dd_apps=$apps; }\n'
                   'dd_behind_game() { [ "$1" = 20 ]; }\n')
         self.assertEqual([self.ASKED] + self.MOVED, self.store(behind + 'run 0 200\n'))
+
+    # 30 is the X server of Steam's display, 31 that of the game's.
+    SERVERS = r'''dd_zram_scan() { _dd_game=$game _dd_pids=(10 11 12) _dd_client=(10 11 12) _dd_others=(20 21 22 31 30) _dd_apps=$apps; }
+for _k in 30:0 31:1; do mkdir -p "$ROOT/proc/${_k%:*}"; echo Xwayland > "$ROOT/proc/${_k%:*}/comm"
+    printf 'Xwayland\0:%s\0-rootless\0' "${_k#*:}" > "$ROOT/proc/${_k%:*}/cmdline"; done
+DISPLAY=:0 STEAM_GAME_DISPLAY_0=:1
+'''
+
+    def test_the_x_server_of_steams_display_goes_to_storage(self):
+        lines = self.store(self.SERVERS + 'run 0 200\n')
+        self.assertIn('move:180 30 /var/tmp 512 3', lines)
+        self.assertEqual([], [line for line in lines if ' 31' in line])
+
+    def test_no_other_x_server_goes_to_storage(self):
+        for case in ('DD_DESKTOP=1', 'unset STEAM_GAME_DISPLAY_0', 'STEAM_GAME_DISPLAY_0=:0', 'unset DISPLAY', 'DISPLAY=:7',
+                     ': > "$ROOT/proc/30/cmdline"', 'rm "$ROOT/proc/30/cmdline"'):
+            with self.subTest(case):
+                lines = self.store(self.SERVERS + case + '; run 0 200\n')
+                self.assertEqual([self.ASKED] + self.MOVED, lines)
+
+    def test_an_x_server_replaced_during_a_move_is_left_alone(self):
+        tool = self.MOVE + """[ "$1" != 10 ] || printf 'Xwayland\\0:1\\0' > "$ROOT/proc/30/cmdline"
+"""
+        lines = self.store(self.SERVERS + 'run 0 200\n', tool=tool)
+        self.assertEqual([], [line for line in lines if line.startswith('move:') and ' 30 ' in line])
 
     def test_only_enough_swapped_memory_is_moved_again(self):
         self.assertEqual([self.ASKED] + self.MOVED + ['move:1380 10 /var/tmp 512', 'move:1380 12 /var/tmp 512'],
@@ -413,6 +438,11 @@ available=4000 apps=" 413150" swap=64
     def test_a_game_goes_to_storage_again_only_a_few_times(self):
         self.assertEqual(6, len(self.heavy('run 0 1500' + chr(10))))
         self.assertEqual(7, len(self.heavy('run 0 1500; apps=" 620"; run 1501 1570' + chr(10))))
+
+    def test_an_x_server_of_the_game_is_never_moved(self):
+        server = 'echo Xwayland > "$ROOT/proc/21/comm"' + chr(10)
+        self.assertEqual([], self.heavy(server + 'run 0 100' + chr(10)))
+        self.assertEqual([], self.program('echo Xwayland > /proc/21/comm'))
 
     def test_a_game_that_did_not_stop_in_time_is_tried_again(self):
         late = self.MOVE + 'echo "%s; it did not stop in time"' + chr(10)
