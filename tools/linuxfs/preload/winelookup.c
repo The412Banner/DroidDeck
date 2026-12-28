@@ -722,15 +722,24 @@ __attribute__((visibility("hidden"))) char *dd_winelookup_realpath(const char *p
   return out ? out : real(path, resolved);
 }
 
+__attribute__((weak, visibility("hidden"))) int dd_shut_retry(int dirfd, const char *path);
+
+static int lookup_shut(int dirfd, const char *path, struct stat *out, int use_fstatat) {
+  int result = lookup(dirfd, path, out, use_fstatat);
+  if (result != 0 && errno == EACCES && dd_shut_retry && absolute(path) && drive_length(path) != 0 && dd_shut_retry(dirfd, path))
+    result = lookup(dirfd, path, out, use_fstatat);
+  return result;
+}
+
 int stat(const char *path, struct stat *out) {
   if (next_stat == NULL) winelookup_init();
-  return lookup(AT_FDCWD, path, out, 0);
+  return lookup_shut(AT_FDCWD, path, out, 0);
 }
 
 int fstatat(int dirfd, const char *path, struct stat *out, int flags) {
   if (next_fstatat == NULL) winelookup_init();
   if (flags != 0 || !absolute(path)) return next_fstatat(dirfd, path, out, flags);
-  return lookup(dirfd, path, out, 1);
+  return lookup_shut(dirfd, path, out, 1);
 }
 
 _Static_assert(sizeof(struct stat) == sizeof(struct stat64), "stat layouts differ");
