@@ -770,3 +770,15 @@ Steam sets `GAMESCOPE_DISPLAY_VIRTUAL_WHITE` to D65 when the user has chosen no 
 as a colour change, so every SDR frame was composited and no game's buffer went to the display directly. D65 is the
 white of the sRGB output, so the adaptation to it does nothing. A white point now counts only when it differs from D65.
 `tools/gamescope/tests/unconverted-frames.cpp` checks the rule.
+
+## 0165 Wayland backend: a smaller game is composited at its own size
+
+Where a frame is composited only so that the game gets its buffer back (0148, 0157) and the picture is one opaque SDR
+layer scaled up to exactly the whole output with the linear filter, the composite is now made at the game's size and the
+host scales it, as it would the game's own buffer. Frames with an overlay, a drawn cursor, another filter or the integer
+scaler, a colour change, HDR or a rotated output are composited at the output's size as before. The smaller images are
+a set of four, given back ten seconds after their last use; the output-sized set is given back the same way while the
+smaller one is in use (0162). When the host still holds all four, that frame is composited at the output's size.
+
+Measured with a 1280x720 game on a 1920x1080 screen (Adreno 830, 60 fps): GPU load 31.4 to 21.2 percent, no added late
+frames.
