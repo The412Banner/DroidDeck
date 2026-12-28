@@ -305,8 +305,8 @@ class SteamTouchControls(
         else -> 30f
     }
 
-    private fun cx(e: Element) = SteamTouchFrame.toX(frameBox, e.x)
-    private fun cy(e: Element) = SteamTouchFrame.toY(frameBox, e.y)
+    private fun cx(e: Element) = SteamTouchFrame.placeX(frameBox, e.x, width.toFloat())
+    private fun cy(e: Element) = SteamTouchFrame.placeY(frameBox, e.y, height.toFloat())
 
     private fun reach(e: Element, x: Float, y: Float) = hypot((x - cx(e)) / radius(e), (y - cy(e)) / radiusY(e))
 
@@ -890,8 +890,8 @@ class SteamTouchControls(
                     editElements[selected] = e.copy(xScale = (pinchScales.first * fx).coerceIn(0.4f, 3f),
                         yScale = (pinchScales.second * fy).coerceIn(0.4f, 3f))
                 } else if (event.pointerCount == 1) {
-                    val nx = SteamTouchFrame.normalizeX(frameBox, event.getX(0) - dragOffset.first).coerceIn(0f, 1f)
-                    val ny = SteamTouchFrame.normalizeY(frameBox, event.getY(0) - dragOffset.second).coerceIn(0f, 1f)
+                    val nx = SteamTouchFrame.dragX(frameBox, event.getX(0) - dragOffset.first, width.toFloat())
+                    val ny = SteamTouchFrame.dragY(frameBox, event.getY(0) - dragOffset.second, height.toFloat())
                     editElements[selected] = e.copy(x = nx, y = ny)
                 }
                 invalidate()
@@ -1285,12 +1285,11 @@ class SteamTouchControls(
         val base = if (existing >= 0) editElements.removeAt(existing) else
             (hidden.firstOrNull { it.type == type } ?: SteamTouchConfig.defaultElement(type, available) ?: Element(type, true, 0.5f, 0.5f))
         hidden.removeAll { it.type == type }
-        val preview = base.copy(visible = true, x = SteamTouchFrame.normalizeX(frameBox, x), y = SteamTouchFrame.normalizeY(frameBox, y))
-        val placed = preview.copy(x = preview.x.coerceIn(0f, 1f), y = preview.y.coerceIn(0f, 1f))
+        val placed = base.copy(visible = true, x = SteamTouchFrame.dragX(frameBox, x, width.toFloat()), y = SteamTouchFrame.dragY(frameBox, y, height.toFloat()))
         editElements += placed
         selected = editElements.size - 1
         dragOffset = 0f to 0f
-        trayDrag = preview
+        trayDrag = placed
         trayOpen = false
         invalidate()
     }

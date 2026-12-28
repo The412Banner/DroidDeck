@@ -18,4 +18,13 @@ object SteamTouchFrame {
     fun normalizeX(box: Box, x: Float) = (x - box.left) / box.width
 
     fun normalizeY(box: Box, y: Float) = (y - box.top) / box.height
+
+    // Positions are relative to the picture, so a control in the bars is saved outside 0..1.
+    fun placeX(box: Box, normalized: Float, viewWidth: Float) = toX(box, normalized).coerceIn(0f, viewWidth)
+
+    fun placeY(box: Box, normalized: Float, viewHeight: Float) = toY(box, normalized).coerceIn(0f, viewHeight)
+
+    fun dragX(box: Box, x: Float, viewWidth: Float) = normalizeX(box, x.coerceIn(0f, viewWidth))
+
+    fun dragY(box: Box, y: Float, viewHeight: Float) = normalizeY(box, y.coerceIn(0f, viewHeight))
 }

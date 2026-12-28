@@ -21,6 +21,40 @@ class SteamTouchFrameTest {
         assertEquals(0.5f, SteamTouchFrame.normalizeY(letterboxed, 540f), 1e-6f)
     }
 
+    private val pillarboxed = SteamTouchFrame.resolve(330f, 0f, 2070f, 1080f, 2400f, 1080f)
+
+    @Test
+    fun controlDraggedIntoABarStaysThere() {
+        for (x in listOf(100f, 2300f)) {
+            val saved = SteamTouchFrame.dragX(pillarboxed, x, 2400f)
+            assertEquals(x, SteamTouchFrame.placeX(pillarboxed, saved, 2400f), 1e-3f)
+        }
+        val saved = SteamTouchFrame.dragY(letterboxed, 100f, 1080f)
+        assertEquals(100f, SteamTouchFrame.placeY(letterboxed, saved, 1080f), 1e-3f)
+    }
+
+    @Test
+    fun dragStopsAtTheViewEdges() {
+        assertEquals(0f, SteamTouchFrame.placeX(pillarboxed, SteamTouchFrame.dragX(pillarboxed, -50f, 2400f), 2400f), 1e-3f)
+        assertEquals(2400f, SteamTouchFrame.placeX(pillarboxed, SteamTouchFrame.dragX(pillarboxed, 2500f, 2400f), 2400f), 1e-3f)
+        assertEquals(1080f, SteamTouchFrame.placeY(letterboxed, SteamTouchFrame.dragY(letterboxed, 1200f, 1080f), 1080f), 1e-3f)
+    }
+
+    @Test
+    fun barPositionIsPulledIntoAViewWithoutBars() {
+        val saved = SteamTouchFrame.dragX(pillarboxed, 100f, 2400f)
+        val full = SteamTouchFrame.resolve(null, null, null, null, 1920f, 1080f)
+        assertEquals(0f, SteamTouchFrame.placeX(full, saved, 1920f), 0f)
+        assertEquals(1920f, SteamTouchFrame.placeX(full, 1.15f, 1920f), 0f)
+    }
+
+    @Test
+    fun withoutBarsDragStaysInUnitRange() {
+        val full = SteamTouchFrame.resolve(null, null, null, null, 1920f, 1080f)
+        assertEquals(0f, SteamTouchFrame.dragX(full, -10f, 1920f), 0f)
+        assertEquals(1f, SteamTouchFrame.dragY(full, 2000f, 1080f), 0f)
+    }
+
     @Test
     fun missingFrameUsesView() {
         val b = SteamTouchFrame.resolve(null, null, null, null, 1920f, 1080f)
