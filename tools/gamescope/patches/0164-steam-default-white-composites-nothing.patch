@@ -1,0 +1,33 @@
+diff --git a/src/steamcompmgr.cpp b/src/steamcompmgr.cpp
+index 403423f4..5805c168 100644
+--- a/src/steamcompmgr.cpp
++++ b/src/steamcompmgr.cpp
+@@ -949,7 +949,7 @@ bool color_mgmt_changes_sdr_frames()
+ 	colour_changes_t changes;
+ 	changes.flGamutWideness = mgmt.sdrGamutWideness;
+ 	changes.flNightModeTint = mgmt.nightmode.amount * mgmt.nightmode.saturation;
+-	changes.bVirtualWhite = mgmt.outputVirtualWhite.x > 0.01f && mgmt.outputVirtualWhite.y > 0.01f;
++	changes.bVirtualWhite = white_point_changes( mgmt.outputVirtualWhite.x, mgmt.outputVirtualWhite.y );
+ 	changes.bLook = pLook && pLook->lutEdgeSize > 0;
+ 	changes.bLutOverride = g_ColorMgmtLutsOverride[ EOTF_Gamma22 ].HasLuts();
+ 	return colours_change( changes );
+diff --git a/src/unconverted_frames.h b/src/unconverted_frames.h
+index 0e67fdff..9fb1891c 100644
+--- a/src/unconverted_frames.h
++++ b/src/unconverted_frames.h
+@@ -5,6 +5,15 @@ static inline float gamut_wideness_past_neutral( float flWideness )
+ 	return flWideness > 0.5f ? 2.0f * flWideness - 1.0f : 0.0f;
+ }
+ 
++// Steam sets the white point to D65 when the user has chosen none, and D65 is the white of the sRGB output.
++static inline bool white_point_changes( float x, float y )
++{
++	if ( !( x > 0.01f && y > 0.01f ) )
++		return false;
++	const float dx = x - 0.3127f, dy = y - 0.3290f;
++	return dx * dx + dy * dy > 0.001f * 0.001f;
++}
++
+ struct colour_changes_t
+ {
+ 	float flGamutWideness = 0.0f;

@@ -763,3 +763,10 @@ scale (`buildSDRColorimetry` in `src/color_helpers.cpp`) on screens without HDR 
 buffer unchanged, so the default has to mean no change there too.
 
 `tools/gamescope/tests/unconverted-frames.cpp` checks both rules.
+
+## 0164 steamcompmgr: Steam's default white point changes nothing
+
+Steam sets `GAMESCOPE_DISPLAY_VIRTUAL_WHITE` to D65 when the user has chosen no white point. 0163 took any white point
+as a colour change, so every SDR frame was composited and no game's buffer went to the display directly. D65 is the
+white of the sRGB output, so the adaptation to it does nothing. A white point now counts only when it differs from D65.
+`tools/gamescope/tests/unconverted-frames.cpp` checks the rule.
