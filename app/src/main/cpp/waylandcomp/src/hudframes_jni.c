@@ -1,9 +1,12 @@
+#include <android/bitmap.h>
 #include <android/native_window_jni.h>
 #include <jni.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "hudframes.h"
+#include "hudline.h"
 
 enum { CAPACITY = 1024 };
 struct hud_reader {
@@ -77,6 +80,51 @@ Java_com_droiddeck_launcher_hud_HudFrames_nativeSetBuffers(JNIEnv *env, jclass c
     if (!window) return JNI_FALSE;
     int ok = ANativeWindow_setBuffersGeometry(window, width, height, WINDOW_FORMAT_RGBA_8888) == 0 &&
              ANativeWindow_setBuffersTransform(window, transform) == 0;
+    ANativeWindow_release(window);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+static int draw_graph(ANativeWindow *window, const uint8_t *behind, const AndroidBitmapInfo *info, const float *points,
+                      int count, const struct hud_stroke *strokes) {
+    int width = (int)info->width, height = (int)info->height;
+    ANativeWindow_Buffer buffer;
+    float *squares = malloc((size_t)width * height * sizeof(*squares));
+    if (!squares) return 0;
+    if (ANativeWindow_lock(window, &buffer, NULL) != 0) {
+        free(squares);
+        return 0;
+    }
+    int fits = buffer.width == width && buffer.height == height &&
+               (buffer.format == WINDOW_FORMAT_RGBA_8888 || buffer.format == WINDOW_FORMAT_RGBX_8888);
+    if (fits) {
+        for (int y = 0; y < height; y++)
+            memcpy((uint8_t *)buffer.bits + (size_t)y * buffer.stride * 4, behind + (size_t)y * info->stride, (size_t)width * 4);
+        hud_line_draw(buffer.bits, buffer.stride, width, height, squares, points, count, strokes, 2);
+    }
+    free(squares);
+    return ANativeWindow_unlockAndPost(window) == 0 && fits;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_droiddeck_launcher_hud_HudFrames_nativeDrawGraph(JNIEnv *env, jclass clazz, jobject surface, jobject behind,
+                                                          jfloatArray points, jfloat glow_width, jint glow, jfloat width,
+                                                          jint colour) {
+    (void)clazz;
+    AndroidBitmapInfo info;
+    void *pixels;
+    if (!surface || !behind || !points || AndroidBitmap_getInfo(env, behind, &info) != 0 ||
+        info.format != ANDROID_BITMAP_FORMAT_RGBA_8888)
+        return JNI_FALSE;
+    ANativeWindow *window = ANativeWindow_fromSurface(env, surface);
+    if (!window) return JNI_FALSE;
+    int ok = 0;
+    jfloat *line = (*env)->GetFloatArrayElements(env, points, NULL);
+    if (line && AndroidBitmap_lockPixels(env, behind, &pixels) == 0) {
+        const struct hud_stroke strokes[] = {{glow_width, (uint32_t)glow}, {width, (uint32_t)colour}};
+        ok = draw_graph(window, pixels, &info, line, (*env)->GetArrayLength(env, points) / 2, strokes);
+        AndroidBitmap_unlockPixels(env, behind);
+    }
+    if (line) (*env)->ReleaseFloatArrayElements(env, points, line, JNI_ABORT);
     ANativeWindow_release(window);
     return ok ? JNI_TRUE : JNI_FALSE;
 }

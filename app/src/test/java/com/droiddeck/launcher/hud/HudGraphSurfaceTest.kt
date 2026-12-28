@@ -198,7 +198,7 @@ class HudGraphSurfaceTest {
             val sideways = degrees % 180 != 0
             val buffer = Bitmap.createBitmap(if (sideways) 20 else 30, if (sideways) 30 else 20, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(buffer)
-            HudGraphSurface.turnCanvas(canvas, degrees, 30, 20)
+            canvas.concat(HudGraphSurface.turned(degrees, 30, 20))
             canvas.drawRect(2f, 3f, 5f, 4f, Paint().apply { color = Color.RED })
             val turnBack = Matrix().apply { postRotate(undone.getValue(HudGraphSurface.undo(degrees))) }
             val shown = Bitmap.createBitmap(buffer, 0, 0, buffer.width, buffer.height, turnBack, false)

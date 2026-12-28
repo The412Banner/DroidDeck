@@ -5,10 +5,10 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
-import android.graphics.PorterDuff
 import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Build
@@ -24,24 +24,24 @@ import android.widget.FrameLayout
 
 /** Draws the frame time line, the same way for the HUD's own view and for its surface. */
 internal class HudGraphLine {
-    class Style(val color: Int, val width: Float, val glowWidth: Float)
+    class Style(val color: Int, val width: Float, val glowWidth: Float) {
+        val glow = Color.argb(56, Color.red(color), Color.green(color), Color.blue(color))
+    }
 
     private val path = Path()
+    private val points = FloatArray(FrameStats.GRAPH_FRAMES * 2)
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
     }
 
     fun draw(canvas: Canvas, rect: RectF, frametimes: FloatArray, style: Style) {
-        val step = rect.width() / (frametimes.size - 1)
+        points(rect, frametimes, points)
         path.rewind()
-        for (i in frametimes.indices) {
-            val px = rect.left + i * step
-            val py = rect.bottom - minOf(frametimes[i], CLIP_MS) / FrameStats.GRAPH_MAX_MS * rect.height()
-            if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
-        }
+        path.moveTo(points[0], points[1])
+        for (i in 2 until points.size step 2) path.lineTo(points[i], points[i + 1])
         if (style.glowWidth > 0f) {
             paint.strokeWidth = style.glowWidth
-            paint.color = Color.argb(56, Color.red(style.color), Color.green(style.color), Color.blue(style.color))
+            paint.color = style.glow
             canvas.drawPath(path, paint)
         }
         paint.strokeWidth = style.width
@@ -49,8 +49,16 @@ internal class HudGraphLine {
         canvas.drawPath(path, paint)
     }
 
-    private companion object {
-        const val CLIP_MS = 49.9f
+    companion object {
+        private const val CLIP_MS = 49.9f
+
+        fun points(rect: RectF, frametimes: FloatArray, out: FloatArray) {
+            val step = rect.width() / (frametimes.size - 1)
+            for (i in frametimes.indices) {
+                out[2 * i] = rect.left + i * step
+                out[2 * i + 1] = rect.bottom - minOf(frametimes[i], CLIP_MS) / FrameStats.GRAPH_MAX_MS * rect.height()
+            }
+        }
     }
 }
 
@@ -80,7 +88,10 @@ internal class HudGraphSurface(context: Context) : SurfaceView(context), Surface
     private var buffers: Triple<Int, Int, Int>? = null
     private var frametimes = FloatArray(FrameStats.GRAPH_FRAMES)
     private var drawn = FloatArray(FrameStats.GRAPH_FRAMES)
-    private val line = HudGraphLine()
+    private val points = FloatArray(FrameStats.GRAPH_FRAMES * 2)
+    private val toBuffer = Matrix()
+    private var behind: Bitmap? = null
+    private var behindOf: Any? = null
     private var thread: HandlerThread? = null
     private var handler: Handler? = null
     private val drawNow = Runnable {
@@ -214,17 +225,30 @@ internal class HudGraphSurface(context: Context) : SurfaceView(context), Surface
             wanted = wantedTurn
         }
         turnBuffers(width, height, wanted)
-        val canvas = runCatching { holder.lockCanvas() }.getOrNull() ?: return false
-        try {
-            canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-            turnCanvas(canvas, turn, width, height)
-            canvas.drawBitmap(shown.background, 0f, 0f, null)
-            canvas.scale(shown.scale, shown.scale)
-            line.draw(canvas, shown.graph, drawn, shown.style)
-        } finally {
-            holder.unlockCanvasAndPost(canvas)
+        HudGraphLine.points(shown.graph, drawn, points)
+        val style = shown.style
+        runCatching {
+            val picture = behind(shown, width, height)
+            toBuffer.mapPoints(points)
+            HudFrames.nativeDrawGraph(
+                holder.surface, picture, points, style.glowWidth * shown.scale, style.glow, style.width * shown.scale, style.color,
+            )
+        }.getOrDefault(false)
+    }
+
+    /** What lies behind the line, turned like the buffers; also sets how the line's points get there. */
+    private fun behind(shown: Look, width: Int, height: Int): Bitmap {
+        val of = Triple(shown, buffers, turn)
+        behind?.let { if (behindOf == of) return it }
+        val sideways = turn == 90 || turn == 270
+        val turned = turned(turn, width, height)
+        toBuffer.setScale(shown.scale, shown.scale)
+        toBuffer.postConcat(turned)
+        return Bitmap.createBitmap(if (sideways) height else width, if (sideways) width else height, Bitmap.Config.ARGB_8888).also {
+            Canvas(it).drawBitmap(shown.background, turned, null)
+            behind = it
+            behindOf = of
         }
-        true
     }
 
     private fun turnBuffers(width: Int, height: Int, wanted: Int) {
@@ -235,6 +259,7 @@ internal class HudGraphSurface(context: Context) : SurfaceView(context), Surface
         val set = runCatching {
             HudFrames.nativeSetBuffers(holder.surface, if (sideways) height else width, if (sideways) width else height, undo(wanted))
         }.getOrDefault(false)
+        if (!set) runCatching { HudFrames.nativeSetBuffers(holder.surface, width, height, 0) }
         turn = if (set) wanted else 0
     }
 
@@ -259,15 +284,14 @@ internal class HudGraphSurface(context: Context) : SurfaceView(context), Surface
         private const val STEADY_MS = 300L
         private const val RETRY_MS = 2000L
 
-        /** Turns [canvas] clockwise, so that what is drawn at [width] x [height] fills the turned buffer. */
-        fun turnCanvas(canvas: Canvas, degrees: Int, width: Int, height: Int) {
+        /** A clockwise turn, after which a picture of [width] x [height] fills the turned buffer. */
+        fun turned(degrees: Int, width: Int, height: Int) = Matrix().apply {
+            setRotate(degrees.toFloat())
             when (degrees) {
-                90 -> canvas.translate(height.toFloat(), 0f)
-                180 -> canvas.translate(width.toFloat(), height.toFloat())
-                270 -> canvas.translate(0f, width.toFloat())
-                else -> return
+                90 -> postTranslate(height.toFloat(), 0f)
+                180 -> postTranslate(width.toFloat(), height.toFloat())
+                270 -> postTranslate(0f, width.toFloat())
             }
-            canvas.rotate(degrees.toFloat())
         }
 
         /** The buffer transform (ANATIVEWINDOW_TRANSFORM) that takes a clockwise turn back. */

@@ -43,6 +43,7 @@ add_library(droiddeckwayland SHARED
         src/framegen_jni.c
         src/hudframes.c
         src/hudframes_jni.c
+        src/hudline.c
 )
 option(DROIDDECK_FRAME_ACQUIRE_PROBE "Build opt-in signaled producer acquire protocol support" ON)
 if (DROIDDECK_FRAME_ACQUIRE_PROBE)
@@ -129,4 +130,5 @@ target_link_libraries(droiddeckwayland
         log
         android
         nativewindow
+        jnigraphics
 )
