@@ -31,7 +31,7 @@ static int mock_gate_barrier(int cmd) {
 
 static unsigned draws, barriers, updates;
 static size_t fail_chunk;
-static int fail_record;
+static int fail_record, fail_stab;
 static VkResult mock_result;
 static __thread int no_heap;
 void *__real_calloc(size_t, size_t);
@@ -39,6 +39,10 @@ void *__wrap_calloc(size_t count, size_t size) {
   assert(!no_heap);
   if (fail_record && size == sizeof(struct rec_vkBeginCommandBuffer)) {
     fail_record = 0;
+    return NULL;
+  }
+  if (fail_stab && size == sizeof(*stab)) {
+    fail_stab = 0;
     return NULL;
   }
   return __real_calloc(count, size);
@@ -2799,7 +2803,143 @@ static void direct_state(void) {
   no_heap = 0;
 }
 
+static uint64_t churn_next_handle = 0x40000ULL;
+static uint64_t churn_forced_handle;
+
+static VkResult churn_create_buf(VkDevice dev, const VkBufferCreateInfo *ci, const VkAllocationCallbacks *a, VkBuffer *out) {
+  (void)dev; (void)ci; (void)a;
+  if (churn_forced_handle) {
+    *out = (VkBuffer)(uintptr_t)churn_forced_handle;
+    churn_forced_handle = 0;
+  } else {
+    *out = (VkBuffer)(uintptr_t)(churn_next_handle += 16ULL);
+  }
+  return VK_SUCCESS;
+}
+
+static void churn_destroy_buf(VkDevice dev, VkBuffer b, const VkAllocationCallbacks *a) {
+  (void)dev; (void)b; (void)a;
+}
+
+static VkResult churn_alloc_mem(VkDevice dev, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *a, VkDeviceMemory *out) {
+  (void)dev; (void)ai; (void)a;
+  if (churn_forced_handle) {
+    *out = (VkDeviceMemory)(uintptr_t)churn_forced_handle;
+    churn_forced_handle = 0;
+  } else {
+    *out = (VkDeviceMemory)(uintptr_t)(churn_next_handle += 16ULL);
+  }
+  return VK_SUCCESS;
+}
+
+static void churn_free_mem(VkDevice dev, VkDeviceMemory m, const VkAllocationCallbacks *a) {
+  (void)dev; (void)m; (void)a;
+}
+
+static void tables_stay_bounded_and_lookup_finds_all(void) {
+  for (int i = 0; i < SHIM_CMD_COUNT; i++) {
+    assert(shim_lookup(shim_cmd_names[i]) != NULL);
+    if (i > 0) assert(strcmp(shim_cmd_names[i - 1], shim_cmd_names[i]) < 0);
+  }
+  assert(shim_lookup(NULL) == NULL);
+  assert(shim_lookup("vkDefinitelyNotARealVulkanCommand") == NULL);
+
+  down.vkCreateBuffer = churn_create_buf;
+  down.vkDestroyBuffer = churn_destroy_buf;
+  down.vkAllocateMemory = churn_alloc_mem;
+  down.vkFreeMemory = churn_free_mem;
+
+  VkDevice dev = (VkDevice)(uintptr_t)0x12340000ULL;
+  VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 4096,
+                            .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT};
+  VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = 4096, .memoryTypeIndex = 0};
+
+  // Seed initial table capacity, then craft wrap-around collisions at slot cap - 1 for both htab and stab.
+  VkBuffer seed = VK_NULL_HANDLE;
+  VkDeviceMemory mseed = VK_NULL_HANDLE;
+  assert(CALL(vkCreateBuffer)(dev, &bci, NULL, &seed) == VK_SUCCESS);
+  assert(CALL(vkAllocateMemory)(dev, &mai, NULL, &mseed) == VK_SUCCESS);
+  size_t init_hcap = hcap, init_scap = scap;
+  assert(init_hcap == 4096 && init_scap == 4096);
+  CALL(vkDestroyBuffer)(dev, seed, NULL);
+  CALL(vkFreeMemory)(dev, mseed, NULL);
+  assert(hcount == 0 && scount == 0);
+
+  uint64_t wrap[6];
+  int nw = 0;
+  for (uint64_t h = 0x100000ULL; nw < 6; h += 16ULL) {
+    if (hslot(h) == init_hcap - 1) wrap[nw++] = h;
+  }
+  for (int i = 0; i < 6; i++) {
+    churn_forced_handle = wrap[i];
+    VkDeviceMemory m = VK_NULL_HANDLE;
+    assert(CALL(vkAllocateMemory)(dev, &mai, NULL, &m) == VK_SUCCESS && (uint64_t)(uintptr_t)m == wrap[i]);
+  }
+  // Delete alternating colliding entries and verify backward-shift preserves the remaining entries.
+  CALL(vkFreeMemory)(dev, (VkDeviceMemory)(uintptr_t)wrap[0], NULL);
+  CALL(vkFreeMemory)(dev, (VkDeviceMemory)(uintptr_t)wrap[2], NULL);
+  assert(!hget(wrap[0]) && !state_get(wrap[0], 0));
+  assert(!hget(wrap[2]) && !state_get(wrap[2], 0));
+  for (int i = 0; i < 6; i++) {
+    if (i == 0 || i == 2) continue;
+    assert(hget(wrap[i]) != NULL && state_get(wrap[i], 0) != NULL);
+  }
+
+  // Churn 10,000 transient buffers and 5,000 transient device allocations: tables must never grow.
+  for (int i = 0; i < 10000; i++) {
+    VkBuffer b = VK_NULL_HANDLE;
+    assert(CALL(vkCreateBuffer)(dev, &bci, NULL, &b) == VK_SUCCESS);
+    assert(state_get((uint64_t)(uintptr_t)b, 0) == NULL);
+    CALL(vkDestroyBuffer)(dev, b, NULL);
+  }
+  for (int i = 0; i < 5000; i++) {
+    VkDeviceMemory m = VK_NULL_HANDLE;
+    assert(CALL(vkAllocateMemory)(dev, &mai, NULL, &m) == VK_SUCCESS);
+    assert(state_get((uint64_t)(uintptr_t)m, 0) != NULL);
+    CALL(vkFreeMemory)(dev, m, NULL);
+    assert(state_get((uint64_t)(uintptr_t)m, 0) == NULL);
+  }
+  assert(hcap == init_hcap && scap == init_scap);
+  assert(hcount == 4 && scount == 4);
+  for (int i = 0; i < 6; i++) {
+    if (i != 0 && i != 2) CALL(vkFreeMemory)(dev, (VkDeviceMemory)(uintptr_t)wrap[i], NULL);
+  }
+  assert(hcount == 0 && scount == 0 && !recs_incomplete);
+}
+
+static VkResult create_test_event(VkDevice d, const VkEventCreateInfo *ci, const VkAllocationCallbacks *a, VkEvent *out) {
+  (void)d;
+  (void)ci;
+  (void)a;
+  *out = (VkEvent)(uintptr_t)0x55551234ULL;
+  return VK_SUCCESS;
+}
+
+static VkResult event_always_set(VkDevice d, VkEvent e) {
+  (void)d;
+  (void)e;
+  return VK_EVENT_SET;
+}
+
+static void checkpoint_rejects_deferred_sync_state_oom(void) {
+  gate_register();
+  command_driver();
+  down.vkCreateEvent = create_test_event;
+  down.vkGetEventStatus = event_always_set;
+  VkEventCreateInfo eci = {.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+  VkEvent ev = VK_NULL_HANDLE;
+  assert(CALL(vkCreateEvent)(test_device, &eci, NULL, &ev) == VK_SUCCESS);
+  assert(state_get((uint64_t)(uintptr_t)ev, 0) == NULL);
+  pthread_mutex_lock(&recs_lock);
+  fill_half_table();
+  pthread_mutex_unlock(&recs_lock);
+  fail_stab = 1;
+  assert(checkpoint() == -1 && !gate_stop && !released && recs_incomplete && !fail_stab);
+}
+
 int main(void) {
+  apart(tables_stay_bounded_and_lookup_finds_all);
+  apart(checkpoint_rejects_deferred_sync_state_oom);
   apart(concurrent_gates);
   apart(gate_membarrier_fallback);
   apart(one_time_rebegin);

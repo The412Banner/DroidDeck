@@ -165,7 +165,7 @@ static void futex_wait(int *w, int v, long ms) {
 
 static void futex_wake(int *w) { syscall(SYS_futex, w, FUTEX_WAKE_PRIVATE, 0x7fffffff, NULL, NULL, 0); }
 
-void shim_enter(void) {
+static struct gate *shim_enter_slow(void) {
   struct gate *g = my_gate;
   if (!g) {
     g = calloc(1, sizeof(*g));
@@ -177,25 +177,42 @@ void shim_enter(void) {
     pthread_mutex_unlock(&gates_lock);
     my_gate = g;
   }
-  // Only this thread writes active. Relaxed loads and stores keep the checkpoint's reads race-free.
   int depth = __atomic_load_n(&g->active, __ATOMIC_RELAXED);
   if (depth) {
     __atomic_store_n(&g->active, depth + 1, __ATOMIC_RELAXED);
-    return;
+    return g;
   }
   for (;;) {
     __atomic_store_n(&g->active, 1, __ATOMIC_RELAXED);
-    // An expedited barrier at gate close orders this store against the stop check on every CPU.
     __asm__ volatile("" ::: "memory");
     if (__atomic_load_n(&gate_expedited, __ATOMIC_ACQUIRE)) {
-      if (__builtin_expect(!__atomic_load_n(&gate_stop, __ATOMIC_ACQUIRE), 1)) return;
+      if (__builtin_expect(!__atomic_load_n(&gate_stop, __ATOMIC_ACQUIRE), 1)) return g;
     } else {
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
-      if (!__atomic_load_n(&gate_stop, __ATOMIC_SEQ_CST)) return;
+      if (!__atomic_load_n(&gate_stop, __ATOMIC_SEQ_CST)) return g;
     }
     __atomic_store_n(&g->active, 0, __ATOMIC_RELEASE);
     futex_wait(&gate_stop, 1, -1);
   }
+}
+
+void shim_enter(void) {
+  struct gate *g = my_gate;
+  if (__builtin_expect(g != NULL, 1)) {
+    int depth = __atomic_load_n(&g->active, __ATOMIC_RELAXED);
+    if (__builtin_expect(depth == 0, 1)) {
+      __atomic_store_n(&g->active, 1, __ATOMIC_RELAXED);
+      __asm__ volatile("" ::: "memory");
+      if (__builtin_expect(__atomic_load_n(&gate_expedited, __ATOMIC_ACQUIRE) &&
+                           !__atomic_load_n(&gate_stop, __ATOMIC_ACQUIRE), 1))
+        return;
+      __atomic_store_n(&g->active, 0, __ATOMIC_RELEASE);
+    } else {
+      __atomic_store_n(&g->active, depth + 1, __ATOMIC_RELAXED);
+      return;
+    }
+  }
+  shim_enter_slow();
 }
 
 void shim_leave(void) {
@@ -208,14 +225,33 @@ static int trace_on = -1;
 
 void shim_enter_cmd(int cmd) {
   int trace = __atomic_load_n(&trace_on, __ATOMIC_RELAXED);
-  if (trace < 0) {
-    trace = getenv("DD_VKSHIM_TRACE") != NULL;
-    __atomic_store_n(&trace_on, trace, __ATOMIC_RELAXED);
+  if (__builtin_expect(trace != 0, 0)) {
+    if (trace < 0) {
+      trace = getenv("DD_VKSHIM_TRACE") != NULL;
+      __atomic_store_n(&trace_on, trace, __ATOMIC_RELAXED);
+    }
+    if (trace) shim_log("call %s", shim_cmd_names[cmd]);
   }
-  if (trace) shim_log("call %s", shim_cmd_names[cmd]);
-  shim_enter();
-  if (__atomic_load_n(&my_gate->active, __ATOMIC_RELAXED) == 1)
-    __atomic_store_n(&my_gate->cmd, cmd, __ATOMIC_RELAXED);
+  struct gate *g = my_gate;
+  if (__builtin_expect(g != NULL, 1)) {
+    int depth = __atomic_load_n(&g->active, __ATOMIC_RELAXED);
+    if (__builtin_expect(depth == 0, 1)) {
+      __atomic_store_n(&g->active, 1, __ATOMIC_RELAXED);
+      __asm__ volatile("" ::: "memory");
+      if (__builtin_expect(__atomic_load_n(&gate_expedited, __ATOMIC_ACQUIRE) &&
+                           !__atomic_load_n(&gate_stop, __ATOMIC_ACQUIRE), 1)) {
+        __atomic_store_n(&g->cmd, cmd, __ATOMIC_RELAXED);
+        return;
+      }
+      __atomic_store_n(&g->active, 0, __ATOMIC_RELEASE);
+    } else {
+      __atomic_store_n(&g->active, depth + 1, __ATOMIC_RELAXED);
+      return;
+    }
+  }
+  g = shim_enter_slow();
+  if (__atomic_load_n(&g->active, __ATOMIC_RELAXED) == 1)
+    __atomic_store_n(&g->cmd, cmd, __ATOMIC_RELAXED);
 }
 
 static int gate_close(long timeout_ms) {
@@ -464,9 +500,22 @@ static struct hent *hget(uint64_t h) {
   return NULL;
 }
 
+static void herase_at(size_t hole) {
+  size_t mask = hcap - 1;
+  for (size_t cur = (hole + 1) & mask; htab[cur].handle; cur = (cur + 1) & mask) {
+    size_t home = hslot(htab[cur].handle);
+    if (((hole - home) & mask) < ((cur - home) & mask)) {
+      htab[hole] = htab[cur];
+      hole = cur;
+    }
+  }
+  htab[hole] = (struct hent){0};
+  hcount--;
+}
+
 static void hdel(uint64_t h) {
   struct hent *e = hget(h);
-  if (e) e->rec = NULL;  // a tombstone: the slot keeps its handle so probing still works
+  if (e) herase_at((size_t)(e - htab));
 }
 
 // What a record keeps beyond its arguments: per object kind.
@@ -708,6 +757,20 @@ static struct obj_state *state_get(uint64_t h, int create) {
   memset(&stab[i].st, 0, sizeof(stab[i].st));
   scount++;
   return &stab[i].st;
+}
+
+static void state_erase_at(size_t hole) {
+  size_t mask = scap - 1;
+  for (size_t cur = (hole + 1) & mask; stab[cur].handle; cur = (cur + 1) & mask) {
+    size_t home = (size_t)((stab[cur].handle * 0x9e3779b97f4a7c15ULL) >> 20) & mask;
+    if (((hole - home) & mask) < ((cur - home) & mask)) {
+      stab[hole] = stab[cur];
+      hole = cur;
+    }
+  }
+  stab[hole].handle = 0;
+  memset(&stab[hole].st, 0, sizeof(stab[hole].st));
+  scount--;
 }
 
 static struct obj_state *state_of(struct shim_rec *r, uint32_t index) { return state_get(r->made[index].handle, 1); }
@@ -1092,7 +1155,8 @@ void shim_created(struct shim_rec *r, VkResult res, const uint64_t *handles, siz
       handle_died(handles[i]);
     }
     hput(handles[i], r, (uint32_t)i);
-    state_drop(handles[i], state_get(handles[i], 1));
+    struct obj_state *old_st = state_get(handles[i], 0);
+    if (old_st) state_drop(handles[i], old_st);
   }
   VkObjectType type = shim_cmd_objtype[r->cmd];
   if (type == VK_OBJECT_TYPE_DEVICE_MEMORY) {
@@ -1121,8 +1185,10 @@ void shim_created(struct shim_rec *r, VkResult res, const uint64_t *handles, siz
       const VkDescriptorSetAllocateInfo *ai = ((struct rec_vkAllocateDescriptorSets *)r)->pAllocateInfo;
       for (size_t i = 0; i < n && i < ai->descriptorSetCount; i++) {
         uint64_t layout = (uint64_t)(uintptr_t)ai->pSetLayouts[i];
-        struct obj_state *ls = layout ? state_get(layout, 0) : NULL;
-        if (!ls) continue;
+        struct hent *le = layout ? hget(layout) : NULL;
+        if (!le || le->rec->cmd != SHIM_vkCreateDescriptorSetLayout) continue;
+        struct obj_state *ls = state_get(layout, 1);
+        if (!ls || ls == &state_sink) continue;
         ls->needed++;
         state_get(handles[i], 1)->layout = layout;
       }
@@ -1130,8 +1196,11 @@ void shim_created(struct shim_rec *r, VkResult res, const uint64_t *handles, siz
   } else if (type == VK_OBJECT_TYPE_PIPELINE_LAYOUT) {
     const VkPipelineLayoutCreateInfo *ci = ((struct rec_vkCreatePipelineLayout *)r)->pCreateInfo;
     for (uint32_t i = 0; i < ci->setLayoutCount; i++) {
-      struct obj_state *ls = ci->pSetLayouts[i] ? state_get((uint64_t)(uintptr_t)ci->pSetLayouts[i], 0) : NULL;
-      if (ls) ls->needed++;
+      uint64_t layout = (uint64_t)(uintptr_t)ci->pSetLayouts[i];
+      struct hent *le = layout ? hget(layout) : NULL;
+      if (!le || le->rec->cmd != SHIM_vkCreateDescriptorSetLayout) continue;
+      struct obj_state *ls = state_get(layout, 1);
+      if (ls && ls != &state_sink) ls->needed++;
     }
     r->holds_sets = 1;
   } else if (type == VK_OBJECT_TYPE_PIPELINE) {
@@ -1287,11 +1356,19 @@ static void pool_release(struct obj_state *ps) {
 }
 
 static void state_drop(uint64_t h, struct obj_state *st) {
+  if (!st) return;
   cb_clear(h, st);
   pool_leave(h);
   pool_release(st);
   free(st->saved);
   if (!st->host_import) ddsnap_vk_control.memory -= st->alloc_size;
+  if (h && st != &state_sink && stab && scap) {
+    size_t i = state_slot(h);
+    if (stab[i].handle == h) {
+      state_erase_at(i);
+      return;
+    }
+  }
   memset(st, 0, sizeof(*st));
 }
 
@@ -2186,11 +2263,15 @@ VKAPI_ATTR void VKAPI_CALL shim_vkDestroyDescriptorSetLayout(VkDevice device, Vk
 }
 
 static void children_died(struct shim_rec *r) {
-  for (size_t i = 0; r->children && i < hcap; i++) {
-    if (htab[i].rec != r || !htab[i].handle) continue;
-    struct obj_state *st = state_get(htab[i].handle, 0);
-    if (st) state_drop(htab[i].handle, st);
-    htab[i].rec = NULL;
+  for (size_t i = 0; r->children && i < hcap;) {
+    if (!htab[i].handle || htab[i].rec != r) {
+      i++;
+      continue;
+    }
+    uint64_t h = htab[i].handle;
+    struct obj_state *st = state_get(h, 0);
+    if (st) state_drop(h, st);
+    herase_at(i);
     r->children--;
   }
 }
@@ -3159,6 +3240,31 @@ static int checkpoint(void) {
         shim_log("checkpoint: queue %p still busy; its pending work is left out", (void *)queues[i]);
   }
   pthread_mutex_lock(&recs_lock);
+  for (struct shim_rec *r = recs_head; r && !recs_incomplete; r = r->next) {
+    if (is_type(r, VK_OBJECT_TYPE_SWAPCHAIN_KHR)) {
+      for (size_t i = 0; i < r->nmade; i++) {
+        if (!r->made[i].live || !r->made[i].handle) continue;
+        struct obj_state *st = state_get(r->made[i].handle, 1);
+        if (!st || st == &state_sink) {
+          recs_incomplete = 1;
+          break;
+        }
+      }
+      continue;
+    }
+    if (!r->nmade || !r->made[0].live || !r->made[0].handle) continue;
+    if (is_type(r, VK_OBJECT_TYPE_DEVICE_MEMORY) || is_type(r, VK_OBJECT_TYPE_FENCE) ||
+        is_type(r, VK_OBJECT_TYPE_EVENT) || is_type(r, VK_OBJECT_TYPE_SEMAPHORE)) {
+      struct obj_state *st = state_get(r->made[0].handle, 1);
+      if (!st || st == &state_sink) recs_incomplete = 1;
+    }
+  }
+  if (recs_incomplete) {
+    pthread_mutex_unlock(&recs_lock);
+    shim_log("checkpoint: some objects were made without a complete record; not saving");
+    gate_open();
+    return -1;
+  }
   uint64_t saved_bytes = 0, read_bytes = 0, staged_bytes = 0;
   int lost = 0;  // allocations whose contents were not saved
   stage_open();
