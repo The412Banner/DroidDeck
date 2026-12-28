@@ -4980,6 +4980,7 @@
     <string name="power_manage_title">Administrer strøm</string>
     <string name="power_master">Administrer strøm for spill</string>
     <string name="power_master_off">Av. DroidDeck endrer ikke klokkene eller viften.</string>
+    <string name="power_master_off_floor">Av. DroidDeck senker bare GPU-ens laveste klokkefrekvens.</string>
     <string name="power_master_on">Gjelder %1$s. Alt settes tilbake når spillet avsluttes.</string>
     <string name="power_intro">Når dette er på, kan DroidDeck holde en bildefrekvens med de laveste klokkene som klarer det, og kjøre viften mot en temperatur. Den registrerer først hva enheten hadde, og setter det tilbake når spillet avsluttes. Den går aldri ut over enhetens egne grenser.</string>
     <string name="power_scope">Gjelder for</string>

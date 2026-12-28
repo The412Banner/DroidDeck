@@ -5056,6 +5056,7 @@
     <string name="power_manage_title">Управление питанием</string>
     <string name="power_master">Управлять питанием в играх</string>
     <string name="power_master_off">Выкл. DroidDeck не меняет частоты и вентилятор.</string>
+    <string name="power_master_off_floor">Выкл. DroidDeck только снижает минимальную частоту GPU.</string>
     <string name="power_master_on">Действует для %1$s. Всё возвращается после закрытия игры.</string>
     <string name="power_intro">Когда включено, DroidDeck удерживает частоту кадров на самых низких частотах, которые с этим справляются, и держит вентилятор на заданной температуре. Сначала он запоминает исходные значения устройства и возвращает их после закрытия игры. Он никогда не выходит за пределы возможностей устройства.</string>
     <string name="power_scope">Применять к</string>

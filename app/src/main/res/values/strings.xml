@@ -5333,6 +5333,7 @@
     <string name="power_manage_title">Manage power</string>
     <string name="power_master">Manage power for games</string>
     <string name="power_master_off">Off. DroidDeck is not changing clocks or the fan.</string>
+    <string name="power_master_off_floor">Off. DroidDeck only lowers the GPU\'s minimum clock.</string>
     <string name="power_master_on">Applies to %1$s. Everything is put back when the game closes.</string>
     <string name="power_intro">When on, DroidDeck can hold a frame rate with the lowest clocks that manage it, and run the fan to a temperature. It records what the device had first and puts it back when the game closes. It never goes beyond the device\'s own limits.</string>
     <string name="power_scope">Apply to</string>

@@ -4980,6 +4980,7 @@
     <string name="power_manage_title">Administrer strøm</string>
     <string name="power_master">Administrer strøm for spil</string>
     <string name="power_master_off">Fra. DroidDeck ændrer ikke klokfrekvenser eller blæseren.</string>
+    <string name="power_master_off_floor">Fra. DroidDeck sænker kun GPU\'ens laveste klokfrekvens.</string>
     <string name="power_master_on">Gælder for %1$s. Alt sættes tilbage, når spillet lukkes.</string>
     <string name="power_intro">Når det er slået til, kan DroidDeck holde en billedfrekvens med de laveste klokfrekvenser, der kan klare det, og køre blæseren efter en temperatur. Den registrerer først, hvad enheden stod på, og sætter det tilbage, når spillet lukkes. Den går aldrig ud over enhedens egne grænser.</string>
     <string name="power_scope">Gælder for</string>

@@ -4953,6 +4953,7 @@
     <string name="power_manage_title">Kelola daya</string>
     <string name="power_master">Kelola daya untuk gim</string>
     <string name="power_master_off">Nonaktif. DroidDeck tidak mengubah clock atau kipas.</string>
+    <string name="power_master_off_floor">Nonaktif. DroidDeck hanya menurunkan clock minimum GPU.</string>
     <string name="power_master_on">Berlaku untuk %1$s. Semua dikembalikan saat gim ditutup.</string>
     <string name="power_intro">Saat aktif, DroidDeck dapat mempertahankan laju bingkai dengan clock terendah yang mampu mencapainya, dan menjalankan kipas hingga suhu tertentu. DroidDeck mencatat nilai perangkat lebih dulu dan mengembalikannya saat gim ditutup. DroidDeck tidak pernah melampaui batas perangkat itu sendiri.</string>
     <string name="power_scope">Berlaku untuk</string>

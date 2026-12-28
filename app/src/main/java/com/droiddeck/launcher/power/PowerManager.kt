@@ -60,6 +60,7 @@ class PowerUiState {
     var sleep: Boolean by mutableStateOf(false)
     var asleep: Boolean by mutableStateOf(false)
     var foreignChoice: ForeignChoice? by mutableStateOf(null)
+    var floorHeld: Boolean by mutableStateOf(false)
 }
 
 /**
@@ -79,9 +80,8 @@ object PowerManager {
     private const val MAIN_FLOOR = 0.5
     private const val VENDOR_FAN = -100
     private const val STOP_WAIT_S = 6L
-    private const val WATCH_FILE = "/data/local/tmp/ddpw.sh"
-    private const val WATCH_MARKER = "/data/local/tmp/ddpw.m"
-    private const val WATCH_LOOP = "/data/local/tmp/ddpw.w"
+    internal const val FLOOR_CHECK_TICKS = 15
+    private const val WATCH_FILES = "/data/local/tmp/ddpw."
 
     val ui = PowerUiState()
 
@@ -111,6 +111,12 @@ object PowerManager {
     internal var writer: PowerWriter? = null
     internal var fs: SysFs = RealSysFs
     internal var screenOnOverride: ((Context) -> Boolean)? = null
+    /** Whether the session is on a screen that is on; the session service answers. */
+    @Volatile internal var sessionShown: () -> Boolean = { true }
+    /** The GPU floor needs no further look this session: it is low enough, or someone else's to set. */
+    internal var floorSettled = false
+    private var floorTicks = 0
+    private var watches = 0
     private var fanInfo: FanInfo? = null
     private var sensors: PowerSensors? = null
     private var temperatureReadings: MangoReadings? = null
@@ -235,6 +241,8 @@ object PowerManager {
             buckets.clear()
         }
         post {
+            floorSettled = false
+            decision = decision ?: PowerStore.foreignChoice(context)
             recover(context)
             probe(context)
             reloadConfig()
@@ -246,6 +254,7 @@ object PowerManager {
     /** Puts everything back before the session goes; waits a few seconds at most for the device service. */
     fun onSessionStop(context: Context) {
         steamGame = null
+        sessionShown = { true }
         GameSpaceFan.update(context, gameRunning = false, now = true)
         synchronized(scheduleLock) {
             sessionActive = false
@@ -269,6 +278,7 @@ object PowerManager {
         appContext = context.applicationContext
         if (suspended) needAutoFrames = false
         syncSchedules()
+        if (suspended) post { if (saved?.floorOnly == true) restore(context, endPause = false) }
         if (suspended && ui.sleep) post { step() }
     }
 
@@ -340,6 +350,7 @@ object PowerManager {
             val off = ui.config.copy(enabled = false, fan = FanMode.STOCK)
             PowerStore.save(context, game, off, perGame = false)
             ui.config = off
+            floorSettled = true
             restore(context, endPause = true)
             ui.active = false
         }
@@ -435,7 +446,7 @@ object PowerManager {
             Log.w(TAG, "could not restore all the state left over from an earlier session; trying again next time")
             return false
         }
-        w.exec("rm -f $WATCH_MARKER $WATCH_FILE $WATCH_LOOP $WATCH_LOOP.p")
+        w.exec("rm -f $WATCH_FILES*")
         PowerStore.setSnapshot(context, null)
         Log.w(TAG, "restored state left over from an earlier session")
         return true
@@ -525,9 +536,14 @@ object PowerManager {
         if (liveMode != LiveReadMode.NONE) {
             ui.live = readLive(context, liveMode, needBatteryC = config.mode == PowerMode.AUTO)
         }
+        // With Power off, the one thing still written is a GPU floor the vendor left near the top.
+        val floor = !floorSettled && scene == PowerScene.NONE && !ui.config.enabled && !suspended && ui.paused == null &&
+            !ui.foreignPending && decision != ForeignChoice.READ_ONLY && sessionShown() && screenOn(context)
+        // Power's own snapshot and the floor's never stand in for each other.
+        saved?.let { if (if (canManage) it.floorOnly else !(floor && it.floorOnly)) restore(context, endPause = false) }
         if (!canManage) {
-            if (saved != null) restore(context, endPause = false)
             ui.active = false
+            if (floor && hw != null && w != null) holdFloor(context, hw, w)
             return
         }
         if (ui.paused != null) return
@@ -556,6 +572,45 @@ object PowerManager {
         if (scene != PowerScene.SLEEP) applyFan(context, w, config)
         sleepApplied = scene == PowerScene.SLEEP && limitsApplied
         ui.active = true
+    }
+
+    /** Lowers a floor near the top to the lowest step, and leaves it alone for the session once anything else wrote it. */
+    private fun holdFloor(context: Context, hw: Hardware, w: PowerWriter) {
+        val gpu = hw.gpu ?: return
+        val path = PowerNodes.GPU_MIN_LEVEL
+        val lowest = gpu.levelOf(0)
+        if (saved != null) {
+            if (++floorTicks % FLOOR_CHECK_TICKS != 0) return
+            // A read that failed says nothing about who owns the value.
+            val now = fs.read(path)?.toIntOrNull() ?: return
+            if (now == lowest) return
+            floorSettled = true
+            restore(context, endPause = false)
+            return
+        }
+        if (PowerStore.snapshot(context) != null && !recover(context, w, hw)) return
+        val found = fs.read(path)?.toIntOrNull() ?: return
+        if (!gpu.floorNearTop(found)) {
+            floorSettled = true
+            return
+        }
+        val mode = w.readMany(listOf(path), "stat -c %a")[path]?.trim() ?: return
+        val snapshot = Saved(Limits(emptyMap(), GpuLimit(found, GpuLimit.KEEP)), mapOf(path to mode), null)
+        PowerStore.setSnapshot(context, PowerSnapshot.encode(snapshot))
+        saved = snapshot
+        if (!watch(hw, w, snapshot)) {
+            floorSettled = true
+            restore(context, endPause = false)
+            return
+        }
+        floorTicks = 0
+        w.run(PowerScripts.floorSwap(found, lowest, "444"))
+        if (fs.read(path)?.toIntOrNull() != lowest) {
+            floorSettled = true
+            restore(context, endPause = false)
+        } else {
+            ui.floorHeld = true
+        }
     }
 
     private fun checkForeignOwnership(context: Context, hw: Hardware, w: PowerWriter): Boolean {
@@ -801,6 +856,12 @@ object PowerManager {
 
     /** Reads the restored nodes back: a write the shell reported as done is not trusted on its own. */
     private fun restored(w: PowerWriter, hw: Hardware, saved: Saved, limits: Boolean): Boolean {
+        if (saved.floorOnly) {
+            // Any other value means it is back, or another writer's together with its mode.
+            val held = hw.gpu?.levelOf(0) ?: return false
+            val now = w.readMany(listOf(PowerNodes.GPU_MIN_LEVEL))[PowerNodes.GPU_MIN_LEVEL]?.trim()?.toIntOrNull()
+            return now != null && now != held
+        }
         val expected = PowerScripts.expected(hw, saved, limits)
         val wrong = PowerScripts.mismatches(
             expected,
@@ -819,6 +880,10 @@ object PowerManager {
         val w = writer
         var ok = true
         if (hw != null && before != null && w != null) {
+            if (before.floorOnly) {
+                val now = fs.read(PowerNodes.GPU_MIN_LEVEL)?.toIntOrNull()
+                if (now != null && now != hw.gpu?.levelOf(0)) floorSettled = true
+            }
             // Limits another tool has since changed are its own now: writing the snapshot back would undo its work.
             if (!ownershipLost) ok = w.run(PowerScripts.restore(hw, before).joinToString("\n")) && restored(w, hw, before, limits = true)
             else if (before.governors.isNotEmpty() && appliedGovernor != null) {
@@ -828,7 +893,7 @@ object PowerManager {
             if (appliedDeviceMode != null) before.performanceMode?.let { ok = PowerDevice.set(w, it) && ok }
             if (touchedFan) before.fan?.let { ok = PowerFan.restore(w, it) && ok }
             // A restore that did not fully run keeps the watchdog and the snapshot, so a later start tries again.
-            if (ok) w.exec("rm -f $WATCH_MARKER $WATCH_FILE $WATCH_LOOP $WATCH_LOOP.p")
+            if (ok) w.exec("rm -f $WATCH_FILES*")
         } else if (before != null) {
             ok = false
         } else if (PowerStore.snapshot(context) != null) {
@@ -839,6 +904,7 @@ object PowerManager {
         }
         val wasActive = before != null
         ownershipLost = false
+        ui.floorHeld = false
         sleepApplied = false
         // A pause lasts until the user resumes, the session ends or the user changes the decision; a game change keeps it.
         if (endPause) ui.paused = null
@@ -860,7 +926,7 @@ object PowerManager {
         if (read != null && hw != null) ui.foreign = ForeignLimits.detect(hw, read)
     }
 
-    private fun watch(hw: Hardware, w: PowerWriter, snapshot: Saved, launch: Boolean = true) {
+    private fun watch(hw: Hardware, w: PowerWriter, snapshot: Saved, launch: Boolean = true): Boolean {
         val fanLines = snapshot.fan?.let {
             listOf(
                 "settings put system fan_mode ${PowerFan.handBackMode(it)}",
@@ -869,8 +935,13 @@ object PowerManager {
         }.orEmpty()
         val lines = PowerScripts.restore(hw, snapshot) +
             listOfNotNull(snapshot.performanceMode?.let { "settings put system performance_mode $it" }) + fanLines
-        val ok = w.run(PowerScripts.watchdog(lines, android.os.Process.myPid(), WATCH_MARKER, WATCH_FILE, WATCH_LOOP, launch).joinToString("\n"))
+        // Files of its own, so a loop left from an earlier hold or an earlier process cannot touch this one.
+        val pid = android.os.Process.myPid()
+        if (launch) watches++
+        val own = "$pid.$watches"
+        val ok = w.run(PowerScripts.watchdog(lines, pid, "${WATCH_FILES}m.$own", "${WATCH_FILES}sh.$own", "${WATCH_FILES}w.$own", launch).joinToString("\n"))
         if (!ok) Log.w(TAG, "no restore watchdog; a crash is only repaired on the next start")
+        return ok
     }
 
     internal fun readLive(context: Context, mode: LiveReadMode = LiveReadMode.FULL, needBatteryC: Boolean = true): PowerLive {

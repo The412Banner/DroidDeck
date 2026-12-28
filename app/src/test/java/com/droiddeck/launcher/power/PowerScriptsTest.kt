@@ -117,7 +117,7 @@ class PowerScriptsTest {
         assertTrue(text.startsWith("mkfifo /w.p 2>/dev/null; while [ -e /proc/99 ] && [ -e /m ]; do "))
         assertTrue(text.contains("s=\$SECONDS; read -t 2 x <> /w.p 2>/dev/null; [ \$SECONDS -gt \$s ] || sleep 2; done"))
         assertEquals(1, Regex("sleep").findAll(text).count())
-        assertTrue(text.endsWith("[ -e /m ] && sh /f.sh; rm -f /m /f.sh /w /w.p"))
+        assertTrue(text.endsWith("[ -e /m ] && { sh /f.sh; rm -f /m /f.sh /w /w.p; }"))
     }
 
     @Test fun aRebuildWithoutLaunchingWritesBesideTheLiveScriptAndMovesItIn() {

@@ -5056,6 +5056,7 @@
     <string name="power_manage_title">Zarządzanie zasilaniem</string>
     <string name="power_master">Zarządzaj zasilaniem gier</string>
     <string name="power_master_off">Wył. DroidDeck nie zmienia taktowania ani wentylatora.</string>
+    <string name="power_master_off_floor">Wył. DroidDeck obniża tylko minimalne taktowanie GPU.</string>
     <string name="power_master_on">Dotyczy %1$s. Wszystko wraca po zamknięciu gry.</string>
     <string name="power_intro">Po włączeniu DroidDeck potrafi utrzymać liczbę klatek przy najniższym taktowaniu, które to udźwignie, i prowadzić wentylator do zadanej temperatury. Najpierw zapisuje stan urządzenia i przywraca go po zamknięciu gry. Nigdy nie przekracza limitów samego urządzenia.</string>
     <string name="power_scope">Zastosuj do</string>

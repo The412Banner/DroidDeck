@@ -4980,6 +4980,7 @@
     <string name="power_manage_title">Gücü yönet</string>
     <string name="power_master">Oyunlar için gücü yönet</string>
     <string name="power_master_off">Kapalı. DroidDeck saat hızlarını ve fanı değiştirmiyor.</string>
+    <string name="power_master_off_floor">Kapalı. DroidDeck yalnızca GPU\'nun en düşük saat hızını düşürüyor.</string>
     <string name="power_master_on">%1$s için geçerli. Oyun kapandığında her şey geri alınır.</string>
     <string name="power_intro">Açıkken DroidDeck bir kare hızını bunu başaran en düşük saat hızlarıyla tutabilir ve fanı belirli bir sıcaklığa göre çalıştırabilir. Önce cihazın ne durumda olduğunu kaydeder, oyun kapandığında geri koyar. Cihazın kendi sınırlarının dışına hiç çıkmaz.</string>
     <string name="power_scope">Şunlara uygula</string>

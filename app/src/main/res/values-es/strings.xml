@@ -5018,6 +5018,7 @@
     <string name="power_manage_title">Gestionar la energía</string>
     <string name="power_master">Gestionar la energía en los juegos</string>
     <string name="power_master_off">Desactivado. DroidDeck no cambia las frecuencias ni el ventilador.</string>
+    <string name="power_master_off_floor">Desactivado. DroidDeck solo baja la frecuencia mínima de la GPU.</string>
     <string name="power_master_on">Se aplica a %1$s. Todo se restaura al cerrar el juego.</string>
     <string name="power_intro">Cuando está activado, DroidDeck puede mantener una tasa de fotogramas con las frecuencias más bajas que lo consigan y llevar el ventilador a una temperatura. Antes anota lo que tenía el dispositivo y lo restaura al cerrar el juego. Nunca supera los límites del propio dispositivo.</string>
     <string name="power_scope">Aplicar a</string>

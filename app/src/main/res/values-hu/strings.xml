@@ -4980,6 +4980,7 @@
     <string name="power_manage_title">Energia kezelése</string>
     <string name="power_master">Energia kezelése játékokhoz</string>
     <string name="power_master_off">Kikapcsolva. A DroidDeck nem módosítja az órajelet és a ventilátort.</string>
+    <string name="power_master_off_floor">Kikapcsolva. A DroidDeck csak a GPU legkisebb órajelét csökkenti.</string>
     <string name="power_master_on">Erre vonatkozik: %1$s. A játék bezárásakor minden visszaáll.</string>
     <string name="power_intro">Bekapcsolva a DroidDeck a legkisebb órajellel tartja a képkockasebességet, amellyel lehet, és a ventilátort egy hőmérsékletre járatja. Előbb feljegyzi, mire volt állítva az eszköz, és a játék bezárásakor visszaállítja. Az eszköz saját korlátain soha nem lép túl.</string>
     <string name="power_scope">Vonatkozik</string>

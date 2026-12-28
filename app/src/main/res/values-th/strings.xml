@@ -4952,6 +4952,7 @@
     <string name="power_manage_title">จัดการพลังงาน</string>
     <string name="power_master">จัดการพลังงานสำหรับเกม</string>
     <string name="power_master_off">ปิดอยู่ DroidDeck ไม่ได้เปลี่ยนความเร็วสัญญาณนาฬิกาหรือพัดลม</string>
+    <string name="power_master_off_floor">ปิดอยู่ DroidDeck ลดเฉพาะความเร็วสัญญาณนาฬิกาต่ำสุดของ GPU</string>
     <string name="power_master_on">มีผลกับ %1$s ทุกอย่างจะถูกคืนค่าเมื่อปิดเกม</string>
     <string name="power_intro">เมื่อเปิด DroidDeck จะรักษาอัตราเฟรมด้วยความเร็วสัญญาณนาฬิกาต่ำสุดที่ทำได้ และเดินพัดลมตามอุณหภูมิที่ตั้งไว้ โดยบันทึกค่าของอุปกรณ์ไว้ก่อนแล้วคืนค่าเมื่อปิดเกม และจะไม่เกินขีดจำกัดของอุปกรณ์เอง</string>
     <string name="power_scope">ใช้กับ</string>

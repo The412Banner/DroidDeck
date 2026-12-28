@@ -9,7 +9,9 @@ internal data class Saved(
     val fan: FanSaved?,
     val governors: Map<Int, String> = emptyMap(),
     val performanceMode: Int? = null,
-)
+) {
+    val floorOnly: Boolean get() = limits.gpu?.maxLevel == GpuLimit.KEEP
+}
 
 internal data class FanSaved(val mode: String, val speed: String?)
 
@@ -70,8 +72,10 @@ internal object PowerScripts {
                 written += PowerNodes.scalingMin(c.policy)
             }
             if (hw.gpu != null) saved.limits.gpu?.let {
-                values[PowerNodes.GPU_MAX_LEVEL] = it.maxLevel.toString()
-                written += PowerNodes.GPU_MAX_LEVEL
+                if (it.maxLevel != GpuLimit.KEEP) {
+                    values[PowerNodes.GPU_MAX_LEVEL] = it.maxLevel.toString()
+                    written += PowerNodes.GPU_MAX_LEVEL
+                }
                 written += PowerNodes.GPU_MIN_LEVEL
             }
         }
@@ -98,8 +102,21 @@ internal object PowerScripts {
 
     /** Writes the whole saved state back, floors included, each with its original mode. */
     fun restore(hw: Hardware, saved: Saved): List<String> =
-        limits(hw, saved.limits, Limits(emptyMap(), null), saved.modes, restoring = true) +
+        if (saved.floorOnly) floor(hw, saved)
+        else limits(hw, saved.limits, Limits(emptyMap(), null), saved.modes, restoring = true) +
             governors(hw, saved.governors, saved.modes)
+
+    /** Replaces the GPU floor only while it still reads [from]: any other value, and its mode, are another writer's. */
+    fun floorSwap(from: Int, to: Int, mode: String): String {
+        val path = PowerNodes.GPU_MIN_LEVEL
+        return "if [ x$from = x\$(cat $path) ]; then chmod 666 $path; echo $to > $path; chmod $mode $path; fi"
+    }
+
+    private fun floor(hw: Hardware, saved: Saved): List<String> {
+        val found = saved.limits.gpu?.minLevel ?: return emptyList()
+        val held = hw.gpu?.levelOf(0) ?: return emptyList()
+        return listOf(floorSwap(held, found, saved.modes[PowerNodes.GPU_MIN_LEVEL] ?: "644"))
+    }
 
     /**
      * Restores [lines] if the process [pid] ends without doing it. The device service takes 240 characters at most and
@@ -127,7 +144,7 @@ internal object PowerScripts {
         append(
             "mkfifo $fifo 2>/dev/null; while [ -e /proc/$pid ] && [ -e $marker ]; do s=\$SECONDS; " +
                 "read -t 2 x <> $fifo 2>/dev/null; [ \$SECONDS -gt \$s ] || sleep 2; done; " +
-                "[ -e $marker ] && sh $file; rm -f $marker $file $loop $fifo",
+                "[ -e $marker ] && { sh $file; rm -f $marker $file $loop $fifo; }",
             loop,
         )
         add("setsid sh $loop </dev/null >/dev/null 2>&1 &")
@@ -139,7 +156,8 @@ internal object PowerSnapshot {
     fun encode(saved: Saved): String = JSONObject().apply {
         val limits = saved.limits
         put("cpu", JSONObject().also { o -> limits.cpu.forEach { (p, l) -> o.put(p.toString(), "${l.minKhz},${l.maxKhz}") } })
-        limits.gpu?.let { put("gpu", "${it.minLevel},${it.maxLevel}") }
+        // A key of its own: an older version would take KEEP for a ceiling to write.
+        limits.gpu?.let { if (saved.floorOnly) put("floor", it.minLevel) else put("gpu", "${it.minLevel},${it.maxLevel}") }
         put("modes", JSONObject(saved.modes))
         saved.fan?.let { put("fan", "${it.mode}|${it.speed ?: ""}") }
         if (saved.governors.isNotEmpty()) put("gov", JSONObject(saved.governors.mapKeys { it.key.toString() }))
@@ -155,7 +173,8 @@ internal object PowerSnapshot {
                 cpu[key.toInt()] = ClusterLimit(min, max)
             }
         }
-        val gpu = if (j.has("gpu")) j.getString("gpu").split(",").map { it.toInt() }.let { GpuLimit(it[0], it[1]) } else null
+        val gpu = if (j.has("gpu")) j.getString("gpu").split(",").map { it.toInt() }.let { GpuLimit(it[0], it[1]) }
+            else if (j.has("floor")) GpuLimit(j.getInt("floor"), GpuLimit.KEEP) else null
         val modes = HashMap<String, String>()
         j.optJSONObject("modes")?.let { o -> for (key in o.keys()) modes[key] = o.getString(key) }
         val fan = if (j.has("fan")) j.getString("fan").split("|", limit = 2).let { FanSaved(it[0], it.getOrNull(1)?.takeIf { s -> s.isNotEmpty() }) } else null

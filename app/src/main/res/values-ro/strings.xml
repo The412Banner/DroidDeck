@@ -5018,6 +5018,7 @@
     <string name="power_manage_title">Gestionează energia</string>
     <string name="power_master">Gestionează energia pentru jocuri</string>
     <string name="power_master_off">Oprit. DroidDeck nu schimbă frecvențele sau ventilatorul.</string>
+    <string name="power_master_off_floor">Oprit. DroidDeck scade doar frecvența minimă a GPU-ului.</string>
     <string name="power_master_on">Se aplică pentru %1$s. Totul revine la normal când jocul se închide.</string>
     <string name="power_intro">Când este activ, DroidDeck poate menține o rată de cadre cu cele mai mici frecvențe care o susțin și poate regla ventilatorul până la o temperatură. Înregistrează mai întâi valorile dispozitivului și le pune la loc când jocul se închide. Nu depășește niciodată limitele dispozitivului.</string>
     <string name="power_scope">Se aplică pentru</string>

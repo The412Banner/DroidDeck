@@ -4980,6 +4980,7 @@
     <string name="power_manage_title">Energie beheren</string>
     <string name="power_master">Energie beheren voor games</string>
     <string name="power_master_off">Uit. DroidDeck wijzigt geen klokken of de ventilator.</string>
+    <string name="power_master_off_floor">Uit. DroidDeck verlaagt alleen de minimale klok van de GPU.</string>
     <string name="power_master_on">Geldt voor %1$s. Alles wordt teruggezet wanneer de game sluit.</string>
     <string name="power_intro">Als dit aan staat, kan DroidDeck een beeldsnelheid vasthouden met de laagste klokken die dat lukt, en de ventilator op een temperatuur laten draaien. Het legt eerst vast wat het apparaat had en zet dat terug wanneer de game sluit. Het gaat nooit verder dan de eigen limieten van het apparaat.</string>
     <string name="power_scope">Toepassen op</string>

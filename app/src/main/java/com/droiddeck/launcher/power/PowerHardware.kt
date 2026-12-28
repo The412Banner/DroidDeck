@@ -28,12 +28,20 @@ data class Gpu(val stepsHz: List<Long>) {
     val top: Int get() = stepsHz.lastIndex
     fun levelOf(index: Int): Int = stepsHz.size - 1 - index
     fun indexOf(level: Int): Int = (stepsHz.size - 1 - level).coerceIn(0, top)
+
+    /** A firmware floor above 75 % of the top clock keeps the GPU from slowing down in light games. */
+    fun floorNearTop(level: Int): Boolean = level in 0 until top && stepsHz[indexOf(level)] * 4 > stepsHz[top] * 3
 }
 
 data class ClusterLimit(val minKhz: Int, val maxKhz: Int)
 
 /** kgsl semantics: [maxLevel] is the fastest level allowed, [minLevel] the slowest, and a larger number is slower. */
-data class GpuLimit(val minLevel: Int, val maxLevel: Int)
+data class GpuLimit(val minLevel: Int, val maxLevel: Int) {
+    companion object {
+        /** As [maxLevel]: the ceiling is not DroidDeck's to write. */
+        const val KEEP = -1
+    }
+}
 
 data class Limits(val cpu: Map<Int, ClusterLimit>, val gpu: GpuLimit?)
 

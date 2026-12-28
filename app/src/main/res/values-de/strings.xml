@@ -4980,6 +4980,7 @@
     <string name="power_manage_title">Energie verwalten</string>
     <string name="power_master">Energie für Spiele verwalten</string>
     <string name="power_master_off">Aus. DroidDeck ändert weder Takte noch Lüfter.</string>
+    <string name="power_master_off_floor">Aus. DroidDeck senkt nur den Mindesttakt der GPU.</string>
     <string name="power_master_on">Gilt für %1$s. Beim Schließen des Spiels wird alles zurückgesetzt.</string>
     <string name="power_intro">Wenn eingeschaltet, hält DroidDeck eine Bildrate mit den niedrigsten Takten, die dafür reichen, und regelt den Lüfter auf eine Temperatur. Es merkt sich vorher den Zustand des Geräts und setzt ihn beim Schließen des Spiels zurück. Die Grenzen des Geräts überschreitet es nie.</string>
     <string name="power_scope">Gilt für</string>

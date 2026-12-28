@@ -98,7 +98,7 @@ private fun ManageGroup(
         ToggleRow(
             host, "power-master", stringResource(R.string.power_master),
             when {
-                !config.enabled -> stringResource(R.string.power_master_off)
+                !config.enabled -> stringResource(if (ui.floorHeld) R.string.power_master_off_floor else R.string.power_master_off)
                 else -> stringResource(R.string.power_master_on, scope)
             },
             checked = config.enabled && writable, enabled = writable,

@@ -777,6 +777,7 @@ class SessionService : Service() {
 
         Log.i(TAG, SessionEvents.step("gpu-clock-pin") { GpuClockPin.start(this) })
         Log.i(TAG, SessionEvents.step("thread-hints") { GameThreadHints.start(this) })
+        com.droiddeck.launcher.power.PowerManager.sessionShown = { hasVisibleSurface }
         runCatching { com.droiddeck.launcher.power.PowerManager.onSessionStart(this) }.onFailure { Log.w(TAG, "power", it) }
 
         val output = SessionState.output

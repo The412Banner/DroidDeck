@@ -4952,6 +4952,7 @@
     <string name="power_manage_title">전력 관리</string>
     <string name="power_master">게임 전력 관리</string>
     <string name="power_master_off">꺼짐. DroidDeck은 클럭이나 팬을 변경하지 않습니다.</string>
+    <string name="power_master_off_floor">꺼짐. DroidDeck은 GPU의 최소 클럭만 낮춥니다.</string>
     <string name="power_master_on">%1$s에 적용됩니다. 게임을 닫으면 모두 원래대로 돌아갑니다.</string>
     <string name="power_intro">켜면 DroidDeck이 목표 프레임 속도를 유지하는 가장 낮은 클럭을 찾아 쓰고, 팬을 지정한 온도에 맞춰 돌립니다. 먼저 기기의 원래 값을 기록해 두었다가 게임을 닫으면 되돌립니다. 기기 자체의 한계를 넘지 않습니다.</string>
     <string name="power_scope">적용 대상</string>

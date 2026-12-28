@@ -5132,6 +5132,7 @@
     <string name="power_manage_title">إدارة الطاقة</string>
     <string name="power_master">إدارة الطاقة للألعاب</string>
     <string name="power_master_off">إيقاف. لا يغيّر DroidDeck الترددات ولا المروحة.</string>
+    <string name="power_master_off_floor">إيقاف. يخفض DroidDeck الحد الأدنى لتردد معالج الرسومات فقط.</string>
     <string name="power_master_on">ينطبق على %1$s. يُعاد كل شيء عند إغلاق اللعبة.</string>
     <string name="power_intro">عند التفعيل، يمكن لـ DroidDeck تثبيت معدل إطارات بأدنى ترددات تحققه، وتشغيل المروحة حتى درجة حرارة معيّنة. يسجّل ما كان عليه الجهاز أولًا ويعيده عند إغلاق اللعبة. ولا يتجاوز حدود الجهاز نفسه أبدًا.</string>
     <string name="power_scope">ينطبق على</string>

@@ -4952,6 +4952,7 @@
     <string name="power_manage_title">Urus kuasa</string>
     <string name="power_master">Urus kuasa untuk permainan</string>
     <string name="power_master_off">Mati. DroidDeck tidak mengubah kelajuan atau kipas.</string>
+    <string name="power_master_off_floor">Mati. DroidDeck hanya menurunkan kelajuan minimum GPU.</string>
     <string name="power_master_on">Terpakai pada %1$s. Semuanya dipulihkan apabila permainan ditutup.</string>
     <string name="power_intro">Apabila dihidupkan, DroidDeck boleh mengekalkan kadar bingkai dengan kelajuan paling rendah yang mampu, dan menjalankan kipas pada suhu tertentu. Ia merekodkan tetapan asal peranti dahulu dan memulihkannya apabila permainan ditutup. Ia tidak pernah melebihi had peranti itu sendiri.</string>
     <string name="power_scope">Guna pada</string>

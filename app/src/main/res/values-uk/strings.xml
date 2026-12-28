@@ -5056,6 +5056,7 @@
     <string name="power_manage_title">Керування живленням</string>
     <string name="power_master">Керувати живленням для ігор</string>
     <string name="power_master_off">Вимкнено. DroidDeck не змінює частоти чи вентилятор.</string>
+    <string name="power_master_off_floor">Вимкнено. DroidDeck лише знижує мінімальну частоту GPU.</string>
     <string name="power_master_on">Застосовується до %1$s. Усе повертається, коли гру закрито.</string>
     <string name="power_intro">Коли ввімкнено, DroidDeck може тримати частоту кадрів на найнижчих частотах, які з цим справляються, і керувати вентилятором до заданої температури. Він спершу запам’ятовує, що було на пристрої, і повертає це, коли гру закрито. Він ніколи не виходить за власні межі пристрою.</string>
     <string name="power_scope">Застосувати до</string>

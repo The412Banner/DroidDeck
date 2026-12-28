@@ -4980,6 +4980,7 @@
     <string name="power_manage_title">Hallitse virtaa</string>
     <string name="power_master">Hallitse pelien virtaa</string>
     <string name="power_master_off">Pois. DroidDeck ei muuta kellotaajuuksia eikä tuuletinta.</string>
+    <string name="power_master_off_floor">Pois. DroidDeck laskee vain GPU:n vähimmäiskellotaajuutta.</string>
     <string name="power_master_on">Koskee: %1$s. Kaikki palautetaan, kun peli sulkeutuu.</string>
     <string name="power_intro">Päällä ollessaan DroidDeck voi pitää kuvataajuuden alimmilla kellotaajuuksilla, joilla se onnistuu, ja ajaa tuuletinta tavoitelämpötilaan. Se tallentaa ensin laitteen omat arvot ja palauttaa ne, kun peli sulkeutuu. Se ei koskaan ylitä laitteen omia rajoja.</string>
     <string name="power_scope">Koskee</string>

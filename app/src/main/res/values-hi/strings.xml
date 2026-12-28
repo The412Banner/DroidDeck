@@ -4980,6 +4980,7 @@
     <string name="power_manage_title">पावर मैनेज करें</string>
     <string name="power_master">गेम के लिए पावर मैनेज करें</string>
     <string name="power_master_off">बंद। DroidDeck क्लॉक या फ़ैन नहीं बदल रहा।</string>
+    <string name="power_master_off_floor">बंद। DroidDeck सिर्फ़ GPU की न्यूनतम क्लॉक कम करता है।</string>
     <string name="power_master_on">%1$s पर लागू। गेम बंद होने पर सब कुछ वापस डाल दिया जाता है।</string>
     <string name="power_intro">चालू होने पर DroidDeck सबसे कम क्लॉक पर फ़्रेम दर टिकाए रख सकता है और फ़ैन को एक तापमान तक चला सकता है। यह पहले डिवाइस पर जो था उसे दर्ज करता है और गेम बंद होने पर वापस डाल देता है। यह डिवाइस की अपनी सीमाओं से कभी आगे नहीं जाता।</string>
     <string name="power_scope">यहाँ लागू करें</string>

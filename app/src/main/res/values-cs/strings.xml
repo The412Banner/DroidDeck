@@ -5056,6 +5056,7 @@
     <string name="power_manage_title">Správa napájení</string>
     <string name="power_master">Spravovat napájení her</string>
     <string name="power_master_off">Vypnuto. DroidDeck nemění takty ani ventilátor.</string>
+    <string name="power_master_off_floor">Vypnuto. DroidDeck jen snižuje minimální takt GPU.</string>
     <string name="power_master_on">Platí pro %1$s. Po zavření hry se vše vrátí.</string>
     <string name="power_intro">Když je zapnuto, DroidDeck dokáže udržet snímkovou frekvenci s nejnižšími takty, které na to stačí, a řídit ventilátor podle teploty. Nejprve si zapamatuje, co mělo zařízení nastavené, a po zavření hry to vrátí. Nikdy nepřekročí limity zařízení.</string>
     <string name="power_scope">Použít na</string>

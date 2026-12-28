@@ -4952,6 +4952,7 @@
     <string name="power_manage_title">管理電源</string>
     <string name="power_master">為遊戲管理電源</string>
     <string name="power_master_off">關閉。DroidDeck 不會更改時脈或風扇。</string>
+    <string name="power_master_off_floor">關閉。DroidDeck 只會降低 GPU 的最低時脈。</string>
     <string name="power_master_on">套用於 %1$s。遊戲關閉時會全部還原。</string>
     <string name="power_intro">開啟後，DroidDeck 會以能達到目標幀率的最低時脈維持幀率，並把風扇調到指定溫度。它會先記錄裝置原有的設定，並在遊戲關閉時還原。它絕不會超出裝置本身的限制。</string>
     <string name="power_scope">套用於</string>

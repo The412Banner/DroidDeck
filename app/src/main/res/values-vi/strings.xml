@@ -4952,6 +4952,7 @@
     <string name="power_manage_title">Quản lý nguồn</string>
     <string name="power_master">Quản lý nguồn cho game</string>
     <string name="power_master_off">Tắt. DroidDeck không thay đổi xung nhịp hay quạt.</string>
+    <string name="power_master_off_floor">Tắt. DroidDeck chỉ hạ xung nhịp tối thiểu của GPU.</string>
     <string name="power_master_on">Áp dụng cho %1$s. Mọi thứ được khôi phục khi game đóng.</string>
     <string name="power_intro">Khi bật, DroidDeck có thể giữ tốc độ khung hình bằng mức xung nhịp thấp nhất đủ dùng, và chạy quạt theo một mức nhiệt độ. Nó ghi lại thiết lập ban đầu của máy và khôi phục khi game đóng. Nó không bao giờ vượt quá giới hạn của chính máy.</string>
     <string name="power_scope">Áp dụng cho</string>

@@ -4952,6 +4952,7 @@
     <string name="power_manage_title">電力を管理</string>
     <string name="power_master">ゲームの電力を管理</string>
     <string name="power_master_off">オフ。DroidDeckはクロックやファンを変更していません。</string>
+    <string name="power_master_off_floor">オフ。DroidDeckはGPUの最低クロックだけを下げています。</string>
     <string name="power_master_on">%1$sに適用されます。ゲームを終了するとすべて元に戻ります。</string>
     <string name="power_intro">オンの間、DroidDeckはそのフレームレートを維持できる最も低いクロックに抑え、ファンを目標温度で回します。最初に端末の設定を記録し、ゲームを終了すると元に戻します。端末本来の上限を超えることはありません。</string>
     <string name="power_scope">適用先</string>
