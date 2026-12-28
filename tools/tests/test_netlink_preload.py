@@ -33,7 +33,7 @@ SHIM = r"""
 
 static pthread_mutex_t *netlink_mutex;
 static __thread int probe_mode;
-static __thread unsigned probe_counts[5];
+static __thread unsigned probe_counts[6];
 
 void test_probe_begin(int capture) {
     memset(probe_counts, 0, sizeof(probe_counts));
@@ -49,7 +49,10 @@ int pthread_mutex_lock(pthread_mutex_t *mutex) {
     static int (*real)(pthread_mutex_t *);
     if (!real) real = dlsym(RTLD_NEXT, "pthread_mutex_lock");
     if (probe_mode == 1) netlink_mutex = mutex;
-    if (probe_mode == 2 && mutex == netlink_mutex) probe_counts[0]++;
+    if (probe_mode == 2) {
+        if (mutex == netlink_mutex) probe_counts[0]++;
+        probe_counts[5]++;
+    }
     return real(mutex);
 }
 
@@ -495,7 +498,7 @@ static void (*probe_end)(unsigned *);
 
 static void *ordinary_traffic(void *argument) {
     int kind = (int)(uintptr_t)argument;
-    unsigned counts[5];
+    unsigned counts[6];
     probe_begin(0);
     int listener = socket(AF_INET, kind, 0);
     int client = socket(AF_INET, kind, 0);
@@ -573,6 +576,7 @@ static void *ordinary_traffic(void *argument) {
     require(counts[2] == (unsigned)rounds, "ordinary traffic has only requested getpeername");
     require(counts[3] == 0, "ordinary traffic avoids restoration fstat");
     require(counts[4] == (unsigned)rounds * 3, "ordinary socket options use one syscall each");
+    require(counts[5] == 0, "ordinary traffic avoids preload mutex locks");
     close(pipes[0]);
     close(pipes[1]);
     close(client);
@@ -585,7 +589,7 @@ static void hotpath_test(int active) {
     probe_begin = dlsym(RTLD_DEFAULT, "test_probe_begin");
     probe_end = dlsym(RTLD_DEFAULT, "test_probe_end");
     require(probe_begin && probe_end, "probe symbols");
-    unsigned counts[5];
+    unsigned counts[6];
     probe_begin(1);
     int descriptor = route_socket();
     probe_end(counts);
@@ -602,6 +606,53 @@ static void hotpath_test(int active) {
         usable(descriptor);
         close(descriptor);
     }
+}
+
+static void transferred_test(const char *mode);
+
+static void scm_rights_ntsync_test(void) {
+    probe_begin = dlsym(RTLD_DEFAULT, "test_probe_begin");
+    probe_end = dlsym(RTLD_DEFAULT, "test_probe_end");
+    require(probe_begin && probe_end, "probe symbols");
+    int transport[2], pipes[2];
+    require(socketpair(AF_UNIX, SOCK_DGRAM, 0, transport) == 0, "rights transport");
+    require(pipe(pipes) == 0, "rights pipe");
+    char byte = 'p';
+    struct iovec part = {.iov_base = &byte, .iov_len = 1};
+    union {
+        struct cmsghdr align;
+        unsigned char bytes[CMSG_SPACE(sizeof(int))];
+    } control;
+    memset(&control, 0, sizeof(control));
+    struct msghdr out = {.msg_iov = &part, .msg_iovlen = 1,
+                         .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes)};
+    struct cmsghdr *hdr = CMSG_FIRSTHDR(&out);
+    hdr->cmsg_level = SOL_SOCKET;
+    hdr->cmsg_type = SCM_RIGHTS;
+    hdr->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(hdr), &pipes[0], sizeof(int));
+    require(sendmsg(transport[0], &out, 0) == 1, "send pipe fd");
+
+    char got = 0;
+    part.iov_base = &got;
+    struct msghdr in = {.msg_iov = &part, .msg_iovlen = 1,
+                        .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes)};
+    unsigned counts[6];
+    probe_begin(0);
+    require(recvmsg(transport[1], &in, 0) == 1 && got == 'p', "recv pipe fd");
+    probe_end(counts);
+    require(counts[1] == 0, "non-socket SCM_RIGHTS skips getsockname under DD_SYNC=1");
+    hdr = CMSG_FIRSTHDR(&in);
+    require(hdr && hdr->cmsg_level == SOL_SOCKET && hdr->cmsg_type == SCM_RIGHTS, "received pipe cmsg");
+    int recvd = -1;
+    memcpy(&recvd, CMSG_DATA(hdr), sizeof(recvd));
+    require(recvd >= 0, "received pipe fd");
+    close(recvd);
+    close(pipes[0]);
+    close(pipes[1]);
+    close(transport[0]);
+    close(transport[1]);
+    transferred_test("received");
 }
 
 static void transferred_test(const char *mode) {
@@ -1334,6 +1385,7 @@ int main(int argc, char **argv) {
         require(argc == 3, "hotpath arguments");
         hotpath_test(atoi(argv[2]));
     }
+    else if (!strcmp(argv[1], "scm_rights_ntsync")) scm_rights_ntsync_test();
     else if (!strcmp(argv[1], "transferred")) {
         require(argc == 3, "transfer arguments");
         transferred_test(argv[2]);
@@ -1450,7 +1502,7 @@ class NetlinkPreloadTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.temp.cleanup()
 
-    def run_program(self, mode, *arguments, snapshot=None, denied=None, tables=None, kernel_links=None):
+    def run_program(self, mode, *arguments, snapshot=None, denied=None, tables=None, kernel_links=None, extra_env=None):
         env = dict(os.environ, LD_PRELOAD=f"{self.preload}:{self.shim}",
                    NETLINK_TEST_SNAPSHOT=str(snapshot or self.snapshot),
                    DD_SYSV_DIR=str(self.directory / "sysv"))
@@ -1460,6 +1512,8 @@ class NetlinkPreloadTest(unittest.TestCase):
             env["NETLINK_TEST_TABLES"] = str(tables)
         if kernel_links:
             env["NETLINK_TEST_KERNEL_LINKS"] = kernel_links
+        if extra_env:
+            env.update(extra_env)
         result = subprocess.run([str(self.program), mode, *arguments], env=env,
                                 capture_output=True, text=True, timeout=5)
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
@@ -1481,6 +1535,9 @@ class NetlinkPreloadTest(unittest.TestCase):
         for active in ("0", "1"):
             with self.subTest(netlink_active=active):
                 self.run_program("hotpath", active)
+
+    def test_ntsync_scm_rights_skips_getsockname_on_non_sockets_and_restores_netlink(self):
+        self.run_program("scm_rights_ntsync", extra_env={"DD_SYNC": "1"})
 
     def test_transferred_sockets_restore_on_receipt_or_netlink_specific_operations(self):
         for mode in ("received", "domain", "bind", "connect", "option"):

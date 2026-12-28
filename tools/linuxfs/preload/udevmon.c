@@ -9,6 +9,7 @@
 #include <limits.h>
 #include <linux/netlink.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -24,7 +25,20 @@ struct stand_in {
 };
 
 static struct stand_in stand_ins[16];
+static uint64_t stand_in_mask;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+
+static inline uint64_t stand_in_bit(int fd) {
+  return 1ULL << ((unsigned)fd & 63u);
+}
+
+static void sync_stand_in_mask_locked(void) {
+  uint64_t mask = 0;
+  for (size_t i = 0; i < sizeof(stand_ins) / sizeof(stand_ins[0]); i++) {
+    if (stand_ins[i].fd >= 0) mask |= stand_in_bit(stand_ins[i].fd);
+  }
+  __atomic_store_n(&stand_in_mask, mask, __ATOMIC_RELEASE);
+}
 
 static void lock_before_fork(void) { pthread_mutex_lock(&lock); }
 static void unlock_after_fork(void) { pthread_mutex_unlock(&lock); }
@@ -33,6 +47,7 @@ static void reset_after_fork(void) { pthread_mutex_init(&lock, NULL); }
 __attribute__((constructor)) static void init_udevmon(void) {
   for (size_t i = 0; i < sizeof(stand_ins) / sizeof(stand_ins[0]); i++)
     stand_ins[i].fd = -1;
+  __atomic_store_n(&stand_in_mask, 0, __ATOMIC_RELEASE);
   pthread_atfork(lock_before_fork, unlock_after_fork, reset_after_fork);
 }
 
@@ -48,6 +63,7 @@ static struct stand_in *available_stand_in(void) {
     if (entry->inode != socket_inode(entry->fd)) {
       close(entry->peer);
       entry->fd = -1;
+      sync_stand_in_mask_locked();
       return entry;
     }
   }
@@ -58,6 +74,8 @@ static int is_stand_in(int fd) {
   int found = 0;
   if (fd < 0)
     return 0;
+  if (!(__atomic_load_n(&stand_in_mask, __ATOMIC_ACQUIRE) & stand_in_bit(fd)))
+    return 0;
   pthread_mutex_lock(&lock);
   for (size_t i = 0; i < sizeof(stand_ins) / sizeof(stand_ins[0]); i++) {
     if (stand_ins[i].fd != fd)
@@ -67,6 +85,7 @@ static int is_stand_in(int fd) {
     } else {
       close(stand_ins[i].peer);
       stand_ins[i].fd = -1;
+      sync_stand_in_mask_locked();
     }
     break;
   }
@@ -103,6 +122,7 @@ static int make_stand_in(int type) {
   struct stand_in *entry = available_stand_in();
   if (entry != NULL) {
     *entry = (struct stand_in){.fd = sv[0], .peer = sv[1], .inode = socket_inode(sv[0])};
+    sync_stand_in_mask_locked();
     pthread_mutex_unlock(&lock);
     return sv[0];
   }
@@ -194,7 +214,9 @@ __attribute__((visibility("hidden"))) int dd_udevmon_bind(int fd, const struct s
   }
   pthread_mutex_lock(&lock);
   struct stand_in *entry = available_stand_in();
+  if (entry != NULL) __atomic_fetch_or(&stand_in_mask, stand_in_bit(fd), __ATOMIC_RELEASE);
   if (entry == NULL || dup3(sv[0], fd, (descriptor & FD_CLOEXEC) ? O_CLOEXEC : 0) < 0) {
+    if (entry != NULL) sync_stand_in_mask_locked();
     pthread_mutex_unlock(&lock);
     close(sv[0]);
     close(sv[1]);
@@ -204,6 +226,7 @@ __attribute__((visibility("hidden"))) int dd_udevmon_bind(int fd, const struct s
   close(sv[0]);
   if (status & O_NONBLOCK) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
   *entry = (struct stand_in){.fd = fd, .peer = sv[1], .inode = socket_inode(fd)};
+  sync_stand_in_mask_locked();
   pthread_mutex_unlock(&lock);
   *rc = 0;
   return 1;
@@ -347,6 +370,7 @@ __attribute__((visibility("default"))) int dd_udevmon_inject(const char *action,
   memcpy(message, &header, sizeof(header));
   memcpy(message + sizeof(header), props, (size_t)used);
   int sent = 0;
+  if (!__atomic_load_n(&stand_in_mask, __ATOMIC_ACQUIRE)) return 0;
   pthread_mutex_lock(&lock);
   for (size_t i = 0; i < sizeof(stand_ins) / sizeof(stand_ins[0]); i++) {
     if (stand_ins[i].fd == -1) continue;

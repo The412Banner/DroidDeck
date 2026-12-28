@@ -876,14 +876,13 @@ out:
   return e;
 }
 
-static uint64_t ns_note_device(int fd) {
-  struct stat st;
+static uint64_t ns_note_device_stat(int fd, const struct stat *st) {
   uint64_t e = 0;
-  if (syscall(SYS_fstat, fd, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
-  if (((uint64_t)st.st_size & ~0xffffull) != NS_DEV_MAGIC) return 0;
+  if (!S_ISREG(st->st_mode)) return 0;
+  if (((uint64_t)st->st_size & ~0xffffull) != NS_DEV_MAGIC) return 0;
   ns_block();
   pthread_mutex_lock(&ns_mx);
-  struct ns_dev *d = ns_table() ? ns_map(fd, (uint32_t)st.st_size & 0xffff, (uint64_t)st.st_ino) : NULL;
+  struct ns_dev *d = ns_table() ? ns_map(fd, (uint32_t)st->st_size & 0xffff, (uint64_t)st->st_ino) : NULL;
   if (d) {
     e = __atomic_load_n(&ns_fdt[fd], __ATOMIC_ACQUIRE);
     if (!e) {
@@ -895,6 +894,12 @@ static uint64_t ns_note_device(int fd) {
   pthread_mutex_unlock(&ns_mx);
   ns_restore();
   return e;
+}
+
+static uint64_t ns_note_device(int fd) {
+  struct stat st;
+  if (fstat(fd, &st) != 0) return 0;
+  return ns_note_device_stat(fd, &st);
 }
 
 static uint64_t ns_lookup(int fd) {
@@ -1546,30 +1551,39 @@ int dd_ntsync_open(const char *path, int flags) {
   return fd;
 }
 
-static void ns_received(struct msghdr *msg) {
-  for (struct cmsghdr *c = CMSG_FIRSTHDR(msg); c; c = CMSG_NXTHDR(msg, c)) {
-    if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
-    size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-    int *fds = (int *)CMSG_DATA(c);
-    for (size_t i = 0; i < n; i++) {
-      int fd = fds[i];
-      if (fd < 0 || fd >= NS_FDS) continue;
-      if (ns_fdt && __atomic_load_n(&ns_fdt[fd], __ATOMIC_ACQUIRE)) ns_forget(fd);
-      ns_note_device(fd);
-    }
-  }
-}
-
 int dd_udevmon_recvmsg(int fd, struct msghdr *msg, int flags, ssize_t (*real_recvmsg)(int, struct msghdr *, int),
                        ssize_t *result) __attribute__((visibility("hidden")));
 int dd_nl_recvmsg(int fd, struct msghdr *msg, int flags, ssize_t (*real_recvmsg)(int, struct msghdr *, int),
                   ssize_t *result) __attribute__((visibility("hidden")));
 void dd_nl_received(struct msghdr *msg) __attribute__((visibility("hidden")));
+void dd_nl_received_fd(int fd) __attribute__((weak, visibility("hidden")));
 void dd_nl_closed(int fd) __attribute__((visibility("hidden")));
 void dd_nl_range_closed(unsigned int first, unsigned int last) __attribute__((visibility("hidden")));
 int dd_nl_before_dup(int fd, void **state) __attribute__((visibility("hidden")));
 void dd_nl_after_dup(void *state, int fd) __attribute__((visibility("hidden")));
 void dd_webpump_read(int fd) __attribute__((visibility("hidden")));
+
+static void ns_received(struct msghdr *msg) {
+  for (struct cmsghdr *c = CMSG_FIRSTHDR(msg); c; c = CMSG_NXTHDR(msg, c)) {
+    if (c->cmsg_len < CMSG_LEN(0)) break;
+    if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+    size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+    for (size_t i = 0; i < n; i++) {
+      int fd;
+      memcpy(&fd, CMSG_DATA(c) + i * sizeof(int), sizeof(int));
+      if (fd < 0) continue;
+      if (fd < NS_FDS && ns_fdt && __atomic_load_n(&ns_fdt[fd], __ATOMIC_ACQUIRE)) ns_forget(fd);
+      struct stat st;
+      if (fstat(fd, &st) != 0) continue;
+      if (S_ISSOCK(st.st_mode)) {
+        if (dd_nl_received_fd) dd_nl_received_fd(fd);
+      } else {
+        dd_nl_closed(fd);
+        if (fd < NS_FDS && S_ISREG(st.st_mode)) ns_note_device_stat(fd, &st);
+      }
+    }
+  }
+}
 
 ssize_t recvmsg(int fd, struct msghdr *msg, int flags) {
   static ssize_t (*real)(int, struct msghdr *, int);
@@ -1581,8 +1595,8 @@ ssize_t recvmsg(int fd, struct msghdr *msg, int flags) {
   if (r > 0) dd_webpump_read(fd);
   if (r >= 0 && msg && msg->msg_control && msg->msg_controllen) {
     int saved = errno;
-    dd_nl_received(msg);
     if (ns_on()) ns_received(msg);
+    else dd_nl_received(msg);
     errno = saved;
   }
   return r;

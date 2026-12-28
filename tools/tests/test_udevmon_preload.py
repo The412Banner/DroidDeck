@@ -22,6 +22,29 @@ PROGRAM = r"""
 int main(int argc, char **argv) {
   unsigned groups = argc > 1 ? (unsigned)atoi(argv[1]) : 2;
   const char *mode = argc > 2 ? argv[2] : "";
+  if (!strcmp(mode, "fastpath")) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) != 0) return 5;
+    int mon = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_KOBJECT_UEVENT);
+    struct sockaddr_nl nl0 = {.nl_family = AF_NETLINK, .nl_groups = 0};
+    if (mon < 0 || bind(mon, (struct sockaddr *)&nl0, sizeof(nl0)) != 0) return 6;
+    struct sockaddr_storage ss;
+    socklen_t slen = sizeof(ss);
+    if (getsockname(mon, (struct sockaddr *)&ss, &slen) != 0 || ss.ss_family != AF_NETLINK) return 7;
+    if (getsockname(pair[0], (struct sockaddr *)&ss, &slen) != 0 || ss.ss_family != AF_UNIX) return 8;
+    int one = 1;
+    if (setsockopt(pair[0], SOL_SOCKET, SO_PASSCRED, &one, sizeof(one)) != 0) return 9;
+    close(mon);
+    int reused = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (reused < 0) return 10;
+    slen = sizeof(ss);
+    if (getsockname(reused, (struct sockaddr *)&ss, &slen) != 0 || ss.ss_family != AF_UNIX) return 11;
+    close(reused);
+    close(pair[0]);
+    close(pair[1]);
+    printf("fastpath ok\n");
+    return 0;
+  }
   if (!strcmp(mode, "churn")) {
     for (int i = 0; i < 16; i++) {
       int closed = socket(AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT);
@@ -106,6 +129,9 @@ class UdevMonitorPreloadTest(unittest.TestCase):
     def test_closed_monitors_do_not_exhaust_stand_in_slots(self):
         out = self.run_program("0", "churn")
         self.assertEqual(["bind 0", "cloexec 1 nonblock 1", "sent 1", "received libudev fields 2"], out)
+
+    def test_non_stand_in_sockets_and_reused_fds_stay_accurate(self):
+        self.assertEqual(["fastpath ok"], self.run_program("0", "fastpath"))
 
 
 if __name__ == "__main__":
