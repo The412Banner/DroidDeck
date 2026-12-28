@@ -83,7 +83,7 @@ class MaliXwaylandComponentTest(unittest.TestCase):
 
     def test_official_release_download_is_cached(self):
         pin = self.fixture(mali.MEMBERS)
-        url = 'https://github.com/Droid-Deck/DroidDeck-Components/releases/download/mali-xwayland-r1/' + mali.BUNDLE
+        url = 'https://github.com/The412Banner/droiddeck-backup/releases/download/mali-xwayland-r1/' + mali.BUNDLE
         with patch.object(mali, 'urlopen', return_value=io.BytesIO(self.local.read_bytes())) as fetch:
             result = mali.assets(self.root, pin)
             self.assertEqual(result, mali.assets(self.root, pin))
