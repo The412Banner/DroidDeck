@@ -196,6 +196,44 @@ class SecondaryLibraryTest {
         assertFalse(binds.any { "/steamapps/common/Some Game" in it })
     }
 
+    @Test fun everyPrivateToolFolderShowsInTheLibrarysOwnListing() {
+        val files = tmp.newFolder("files")
+        val library = tmp.newFolder("shared")
+        val guest = "/mnt/droiddeck-sd"
+        val binds = SecondaryLibrary.binds(files, library, listOf(guest)) + SecondaryLibrary.runtimeBinds(files, library, listOf(guest))
+        for (parent in listOf("steamapps/common", "steamapps/downloading")) {
+            val bound = binds.map { it.substringAfterLast(":$guest/") }.filter { it.startsWith("$parent/") }
+                .map { it.substringAfterLast('/').lowercase() }.toSet()
+            val listed = File(library, parent).list()!!.toSet()
+            assertEquals(bound, listed.map { it.lowercase() }.toSet())
+            assertEquals(bound.size, listed.size)
+        }
+        assertTrue(File(library, "steamapps/common/FEX-Emu").list()!!.isEmpty())
+    }
+
+    @Test fun aFolderShownInTheLibraryIsNeverTakenForAnEarlierInstall() {
+        val files = tmp.newFolder("files")
+        val library = tmp.newFolder("shared")
+        val guests = listOf("/mnt/droiddeck-sd")
+        SecondaryLibrary.binds(files, library, guests)
+        val installed = File(SecondaryLibrary.privateRoot(files, library), "steamapps/common/FEX-Emu")
+        File(installed, "toolmanifest.vdf").writeText("manifest")
+        repeat(2) { SecondaryLibrary.binds(files, library, guests) }
+        assertEquals("manifest", File(installed, "toolmanifest.vdf").readText())
+        assertTrue(File(library, "steamapps/common/FEX-Emu").list()!!.isEmpty())
+    }
+
+    @Test fun aFolderTheLibraryCannotShowIsReportedAndStaysBound() {
+        val files = tmp.newFolder("files")
+        val library = tmp.newFolder("shared")
+        File(library, "steamapps").mkdirs()
+        File(library, "steamapps/downloading").writeText("")
+        val problems = ArrayList<String>()
+        val binds = SecondaryLibrary.binds(files, library, listOf("/mnt/droiddeck-sd")) { problems.add(it) }
+        assertTrue(binds.any { it.endsWith(":/mnt/droiddeck-sd/steamapps/downloading/3127680") })
+        assertTrue(problems.any { "steamapps/downloading/3127680" in it })
+    }
+
     @Test fun anInstalledRuntimeIsAlwaysStagedAndAGameWithItsIdNeverIs() {
         val files = tmp.newFolder("files")
         val library = tmp.newFolder("shared")

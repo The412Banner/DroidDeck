@@ -154,7 +154,13 @@ object SecondaryLibrary {
             .onFail { folder, error -> problem("$folder could not be read: $error") }
             .filter { Files.isRegularFile(it.toPath(), NOFOLLOW_LINKS) }
             .forEach { it.setExecutable(true, true) }
+        showInListings(File(library, paths.first()), problem)
         return paths.map { target to it }
+    }
+
+    private fun showInListings(folder: File, problem: (String) -> Unit) {
+        val shown = runCatching { folder.isDirectory || folder.mkdirs() || folder.isDirectory }.getOrDefault(false)
+        if (!shown) problem("$folder could not be created; Steam cannot see what is installed there")
     }
 
     private fun marker(target: File) = File(target.parentFile, ".${target.name}.migrated")
