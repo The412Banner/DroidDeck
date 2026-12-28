@@ -2381,6 +2381,59 @@ class NativeHookHandoffTest(unittest.TestCase):
                 self.assertEqual(ended, result)
                 self.assertTrue(least <= took <= most, took)
 
+    def test_without_an_app_cgroup_a_program_stays_while_its_child_runs(self):
+        cc = shutil.which("cc")
+        if cc is None:
+            self.skipTest("no host compiler")
+        hook = HOOK_BUILD.with_name("hook").joinpath("handoff.c").read_text()
+        functions = "".join(re.search(r"^static (?:int|void) %s\(.*?^}\n" % name, hook, re.S | re.M).group(0)
+                            for name in ("ddh_child_runs", "ddh_cgroup_unknown_note", "ddh_linger"))
+        source = Path(self.tmp.name) / "stays.c"
+        source.write_text("#define _GNU_SOURCE\n" + "".join("#include <%s>\n" % name for name in (
+            "errno.h", "fcntl.h", "poll.h", "signal.h", "stdio.h", "stdlib.h", "string.h", "sys/syscall.h", "sys/wait.h", "time.h",
+            "unistd.h")) + "static volatile int ddnatv_lingering;\n"
+            "static void ddh_linger_note(const char *what, long value) { (void)what; (void)value; }\n"
+            "static int ddh_cgroup_line(pid_t pid, const char *want, char *out, size_t size) {\n"
+            "  (void)pid; (void)want; (void)out; (void)size; return 0;\n}\n"
+            "static pid_t ddh_find_cgroup_member(const char *line, pid_t self) { (void)line; (void)self; return 0; }\n"
+            "static int ddh_cgroup_member(pid_t pid, const char *line) { (void)pid; (void)line; return 0; }\n"
+            "static int ddh_threads_ended(void) { return 1; }\n"
+            "static void ddh_mark_exited(void) {}\n" + functions +
+            "int main(int argc, char **argv) {\n"
+            "  if (argc > 2 && !fork()) { close(2); usleep(atoi(argv[2]) * 1000); _exit(0); }\n"
+            "  ddh_linger(0);\n"
+            "  FILE *out = fopen(argv[1], \"w\");\n"
+            "  fprintf(out, \"%d\", ddnatv_lingering);\n"
+            "  return fclose(out);\n}\n")
+        program = Path(self.tmp.name) / "stays"
+        subprocess.run([cc, "-O1", "-o", str(program), str(source)], check=True)
+        answer = Path(self.tmp.name) / "stayed"
+        for args, stayed in (([], "0"), (["1500"], "1")):
+            with self.subTest(args=args):
+                start = time.monotonic()
+                run = subprocess.run([str(program), str(answer), *args], stderr=subprocess.PIPE, text=True, check=True, timeout=30)
+                self.assertEqual(stayed, answer.read_text())
+                self.assertEqual(stayed == "1", "stays for its child, no app cgroup in:" in run.stderr, run.stderr)
+                if args:
+                    self.assertGreaterEqual(time.monotonic() - start, 1.5)
+        for reader in ("full", "gone"):
+            with self.subTest(stderr=reader):
+                read, write = os.pipe()
+                if reader == "gone":
+                    os.close(read)
+                else:
+                    os.set_blocking(write, False)
+                    with self.assertRaises(BlockingIOError):
+                        while True:
+                            os.write(write, b"x" * 4096)
+                    os.set_blocking(write, True)
+                answer.unlink()
+                subprocess.run([str(program), str(answer), "200"], stderr=write, check=True, timeout=30, restore_signals=True)
+                os.close(write)
+                if reader == "full":
+                    os.close(read)
+                self.assertEqual("1", answer.read_text())
+
     def test_a_long_wait_for_a_handed_off_program_wakes_rarely(self):
         # 20 ms pauses for eight seconds would be 400 wakeups; past the first second they are 100 ms
         result, requests, out = self.run_parent("longwait", "sleep")

@@ -620,7 +620,7 @@ static int ddh_open_listed(const char *path) {
 
 // The line of /proc/PID/cgroup that names the app's per-process cgroup ("...:/uid_U/pid_P").
 static int ddh_cgroup_line(pid_t pid, const char *want, char *out, size_t size) {
-    char path[48], buf[512];
+    char path[48], buf[4096];
     snprintf(path, sizeof(path), "/proc/%d/cgroup", (int)pid);
     int fd = want ? ddh_open_listed(path) : (int)syscall(SYS_openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
@@ -730,35 +730,60 @@ static int ddh_threads_ended(void) {
     return threads == 1;
 }
 
+static int ddh_child_runs(void) {
+    long child;
+    while ((child = syscall(SYS_wait4, -1, NULL, WNOHANG, NULL)) > 0) {
+    }
+    return child == 0;
+}
+
+// For the session log. At most a page, and only when the pipe has room for it: nothing here may block.
+static void ddh_cgroup_unknown_note(void) {
+    char cgroup[3900], text[4096];
+    int fd = (int)syscall(SYS_openat, AT_FDCWD, "/proc/self/cgroup", O_RDONLY | O_CLOEXEC);
+    long n = fd < 0 ? 0 : syscall(SYS_read, fd, cgroup, sizeof(cgroup) - 1);
+    if (fd >= 0) syscall(SYS_close, fd);
+    if (n < 0) n = 0;
+    cgroup[n] = 0;
+    for (long i = 0; i < n; i++)
+        if (cgroup[i] == '\n') cgroup[i] = ' ';
+    int len = snprintf(text, sizeof(text), "ddnatv handoff: %s %d stays for its child, no app cgroup in: %s\n",
+                       program_invocation_short_name, (int)getpid(), cgroup);
+    if (len >= (int)sizeof(text)) len = sizeof(text) - 1;
+    struct pollfd log = {2, POLLOUT, 0};
+    struct timespec now = {0, 0};
+    if (len > 0 && syscall(SYS_ppoll, &log, 1, &now, NULL, 0) == 1 && log.revents == POLLOUT)
+        syscall(SYS_write, 2, text, (size_t)len);
+}
+
 // Android kills every process in a worker's cgroup when the worker's own process ends: a program's
 // daemon (wineserver forks it and exits) or a job it left running would die with it. So the program's
 // process stays, as if it had exited (no fds but the worker's binder, no signals), until they are gone.
 static void ddh_linger(int flush) {
     char line[160];
     pid_t self = getpid();
-    if (!ddh_cgroup_line(self, NULL, line, sizeof(line))) {
-        ddh_linger_note("no cgroup line", 0);
-        return;
-    }
-    pid_t member = ddh_find_cgroup_member(line, self);
-    ddh_linger_note("cgroup member", member);
+    int known = ddh_cgroup_line(self, NULL, line, sizeof(line));
+    pid_t member = known ? ddh_find_cgroup_member(line, self) : 0;
+    ddh_linger_note(known ? "cgroup member" : "no cgroup line", member);
+    if (!known && ddh_child_runs()) member = -1;
     // Not with other threads, which would go on running the program's code meanwhile.
-    if (member <= 0 || !ddh_threads_ended()) return;
-    if (!ddh_cgroup_member(member, line)) member = ddh_find_cgroup_member(line, self);
-    if (member <= 0) return;
+    if (!member || !ddh_threads_ended()) return;
+    if (known && !ddh_cgroup_member(member, line)) member = ddh_find_cgroup_member(line, self);
+    if (!member) return;
     if (flush) fflush(NULL);
     ddh_mark_exited();
     sigset_t all;
     sigfillset(&all);
     sigprocmask(SIG_SETMASK, &all, NULL);
+    if (!known) ddh_cgroup_unknown_note();
     close_range(0, ~0U, 0);
     ddnatv_lingering = 1;
-    while (member > 0) {
-        while (syscall(SYS_wait4, -1, NULL, WNOHANG, NULL) > 0) {
-        }
+    while (member) {
+        int child = ddh_child_runs();
         struct timespec second = {1, 0};
         nanosleep(&second, NULL);
-        if (!ddh_cgroup_member(member, line)) member = ddh_find_cgroup_member(line, self);
+        if (!known) member = child ? -1 : 0;
+        else if (!ddh_cgroup_member(member, line)) member = ddh_find_cgroup_member(line, self);
     }
 }
 
