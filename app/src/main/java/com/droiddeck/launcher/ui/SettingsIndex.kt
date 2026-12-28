@@ -184,6 +184,7 @@ internal object SettingsIndex {
 
         d(R.string.drawer_page_display, R.string.drawer_frame_limit, "fps", "cap", "limit", "non-steam", "desktop"),
         d(R.string.drawer_page_display, R.string.frame_gen_title, "lsfg", "lossless", "fps"),
+        d(R.string.drawer_page_display, R.string.display_picture_position, "align", "anchor", "top", "bottom", "left", "right", "center", "desktop", "keyboard"),
         d(R.string.drawer_page_display, R.string.display_filter, "upscale", "fsr", "sharpness"),
         d(R.string.drawer_hud, R.string.drawer_hud, "fps", "counter", "overlay", "performance"),
         d(R.string.drawer_hud, R.string.perf_gpuclock, "gpu", "clock", "max"),

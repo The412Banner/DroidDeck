@@ -176,11 +176,36 @@ class SessionSecondScreenTest {
         assertEquals(listOf("top", "bottom"), choices)
     }
 
-    @Test fun desktopDisplayDoesNotOfferSteamPicturePosition() {
+    @Test fun desktopDisplayCanChoosePicturePositionLive() {
         SessionState.mode = SessionService.MODE_DESKTOP
+        val position = mutableStateOf("center")
+        val choices = mutableListOf<String>()
         compose.setContent {
             DroidDeckTheme {
-                SessionDrawer(true, SessionDrawerPage.DISPLAY, false, {}, actions(false, emptyList()))
+                SessionDrawer(true, SessionDrawerPage.DISPLAY, false, {}, actions(
+                    steam = false, displays = emptyList(), desktop = true,
+                    picturePosition = position.value,
+                    onPicturePosition = { choices += it; position.value = it },
+                ))
+            }
+        }
+        compose.openSection("display")
+        val picker = compose.onNodeWithTag("setting-picture-position")
+        picker.performScrollTo().assert(hasText(context.getString(R.string.display_position_center))).performClick()
+        compose.onNodeWithText(context.getString(R.string.display_position_top)).performClick()
+        picker.assert(hasText(context.getString(R.string.display_position_top))).performClick()
+        compose.onNodeWithText(context.getString(R.string.display_position_bottom)).performClick()
+        picker.assert(hasText(context.getString(R.string.display_position_bottom)))
+        assertEquals(listOf("top", "bottom"), choices)
+    }
+
+    @Test fun directDisplayDoesNotOfferPicturePosition() {
+        SessionState.mode = SessionService.MODE_RUN
+        compose.setContent {
+            DroidDeckTheme {
+                SessionDrawer(true, SessionDrawerPage.DISPLAY, false, {}, actions(
+                    steam = false, displays = emptyList(), desktop = false, direct = true,
+                ))
             }
         }
         compose.openSection("display")

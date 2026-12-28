@@ -204,10 +204,21 @@ private fun FrostedStepOut() = Frosted(cards = true) {
 
 /** The in-game menu on one page, as a session shows it. */
 @Composable
-private fun SessionMenu(page: SessionDrawerPage, steam: Boolean = true, desktop: Boolean = false, saveStates: Boolean = false) = PreviewHost {
+private fun SessionMenu(
+    page: SessionDrawerPage,
+    steam: Boolean = true,
+    desktop: Boolean = false,
+    saveStates: Boolean = false,
+    openSections: List<String> = emptyList(),
+    picturePosition: String = "center",
+) = PreviewHost {
     val context = LocalContext.current
-    if (saveStates) remember { DrawerSectionState.openForPreview(context, listOf("session-behavior")) }
-    SessionDrawer(true, page, controllerActive = true, onPageChange = {}, a = sampleDrawerActions(steam, desktop, snapshotsOn = saveStates))
+    val sections = if (saveStates) openSections + "session-behavior" else openSections
+    if (sections.isNotEmpty()) remember(sections) { DrawerSectionState.openForPreview(context, sections) }
+    SessionDrawer(
+        true, page, controllerActive = true, onPageChange = {},
+        a = sampleDrawerActions(steam, desktop, snapshotsOn = saveStates, picturePosition = picturePosition),
+    )
 }
 
 @DroidDeckPreviews @Composable private fun SessionMenuControllerPreview() = SessionMenu(SessionDrawerPage.CONTROLLER)
@@ -216,6 +227,8 @@ private fun SessionMenu(page: SessionDrawerPage, steam: Boolean = true, desktop:
 @DroidDeckPreviews @Composable private fun SessionMenuSessionPreview() = SessionMenu(SessionDrawerPage.SESSION)
 @DroidDeckPreviews @Composable private fun SessionMenuSaveStatePreview() = SessionMenu(SessionDrawerPage.SESSION, saveStates = true)
 @DroidDeckPreviews @Composable private fun SessionMenuDesktopPreview() = SessionMenu(SessionDrawerPage.CONTROLLER, steam = false, desktop = true)
+@DroidDeckPreviews @Composable private fun SessionMenuDesktopDisplayPreview() =
+    SessionMenu(SessionDrawerPage.DISPLAY, steam = false, desktop = true, openSections = listOf("display"), picturePosition = "top")
 
 /** The in-game menu docked on the bottom screen, with the screen picker in its header. */
 @Composable
@@ -408,6 +421,9 @@ internal val previewCases: List<PreviewCase> = com.droiddeck.launcher.files.expl
     PreviewCase("session-menu-session") { SessionMenu(SessionDrawerPage.SESSION) },
     PreviewCase("session-menu-save-state") { SessionMenu(SessionDrawerPage.SESSION, saveStates = true) },
     PreviewCase("session-menu-desktop") { SessionMenu(SessionDrawerPage.CONTROLLER, steam = false, desktop = true) },
+    PreviewCase("session-menu-desktop-display") {
+        SessionMenu(SessionDrawerPage.DISPLAY, steam = false, desktop = true, openSections = listOf("display"), picturePosition = "top")
+    },
     PreviewCase("session-menu-docked") { DockedMenu(SessionDrawerPage.CONTROLLER) },
     PreviewCase("session-menu-docked-display") { DockedMenu(SessionDrawerPage.DISPLAY) },
     PreviewCase("bottom-panel-bar") { BottomPanelBar() },

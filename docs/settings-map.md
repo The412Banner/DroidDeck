@@ -107,6 +107,7 @@ Links of the form `droiddeck://settings/<section>` open a Settings section direc
 | --- | --- | --- |
 | Frame limit | In-game menu › Display | fps, cap, limit, non-steam, desktop |
 | Frame generation | In-game menu › Display | lsfg, lossless, fps |
+| Picture position | In-game menu › Display | align, anchor, top, bottom, left, right, center, desktop, keyboard |
 | Scaling filter | In-game menu › Display | upscale, fsr, sharpness |
 | Performance HUD | In-game menu › Performance HUD | fps, counter, overlay, performance |
 | Hold the GPU at its top clock | In-game menu › Performance HUD | gpu, clock, max |

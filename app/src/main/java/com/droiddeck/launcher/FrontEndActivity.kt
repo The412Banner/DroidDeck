@@ -2733,7 +2733,7 @@ class FrontEndActivity : ComponentActivity(), com.droiddeck.launcher.ui.AgentPet
             steamDownloadsInBackground = SessionPrefs.steamDownloadsInBackground(this)
             adaptiveDelay = SessionPrefs.adaptiveSuspendDelaySeconds(this)
             adaptiveLowMemory = SessionPrefs.adaptiveSuspendOnLowMemory(this)
-            if (mode == SessionService.MODE_STEAM) loadPicturePositions()
+            if (mode == SessionService.MODE_STEAM || mode == SessionService.MODE_DESKTOP) loadPicturePositions()
         }
         compatLaunchVisible = true
         com.droiddeck.launcher.ui.DualScreenPanel.yieldTo(taskId, false)

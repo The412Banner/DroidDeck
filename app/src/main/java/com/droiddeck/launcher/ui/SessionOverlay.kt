@@ -1165,7 +1165,7 @@ private fun DrawerDisplayPage(host: MenuHost, a: DrawerActions, track: (String) 
             stringResource(R.string.setup_fullscreen_on),
             FullscreenMode.entries.map { it to stringResource(it.label) }, a.fullscreenMode,
             chipModifier = track("session-fullscreen"), onPick = a.onFullscreenMode)
-        if (a.steam) PicturePositionRow(host, a.picturePosition, track("picture-position"), onPick = a.onPicturePosition)
+        if (a.steam || a.desktop) PicturePositionRow(host, a.picturePosition, track("picture-position"), onPick = a.onPicturePosition)
     }
     val filters = SessionPrefs.upscalerChoices(LocalContext.current)
     val integer = stringResource(if (a.integerScaling) R.string.display_scaling_integer else R.string.display_scaling_fit)
