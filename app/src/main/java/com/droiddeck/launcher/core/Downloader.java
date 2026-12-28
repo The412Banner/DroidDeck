@@ -190,8 +190,10 @@ public final class Downloader {
     public static String downloadString(String url, java.util.function.BooleanSupplier cancelled) {
         List<String> sources = DownloadSource.INSTANCE.candidates(url);
         LAST_FAILURE.remove();
+        boolean missing = false;
         for (int i = 0; i < sources.size(); i++) {
             if (isCancelled(cancelled)) return null;
+            if (missing && !DownloadSource.INSTANCE.isBackup(sources.get(i))) continue;
             if (i > 0) Log.i(TAG, "retrying " + url + " via " + sources.get(i));
             Fetch fetch = fetch(sources.get(i), cancelled);
             if (isCancelled(cancelled)) return null;
@@ -200,7 +202,10 @@ public final class Downloader {
                 DownloadSource.INSTANCE.succeeded(sources.get(i));
                 return fetch.body;
             }
-            if (fetch.fatal && sources.get(i).equals(url)) return null;
+            if (fetch.fatal && sources.get(i).equals(url)) {
+                if (DownloadSource.INSTANCE.backups(url).isEmpty()) return null;
+                missing = true;
+            }
         }
         DownloadSource.INSTANCE.failed();
         return null;
@@ -218,9 +223,16 @@ public final class Downloader {
 
     public static String downloadDirect(String url, java.util.function.BooleanSupplier cancelled) {
         LAST_FAILURE.remove();
-        if (isCancelled(cancelled)) return null;
-        Fetch result = fetch(url, cancelled);
-        return isCancelled(cancelled) ? null : result.body;
+        for (String source : DownloadSource.INSTANCE.withBackups(url)) {
+            if (isCancelled(cancelled)) return null;
+            Fetch result = fetch(source, cancelled);
+            if (isCancelled(cancelled)) return null;
+            if (result.body != null) {
+                LAST_FAILURE.remove();
+                return result.body;
+            }
+        }
+        return null;
     }
 
     public static boolean downloadFile(String url, File destination, boolean resume,
@@ -270,7 +282,7 @@ public final class Downloader {
     }
 
     static List<String> sources(String url, String expectedSha256) {
-        return expectedSha256 == null ? java.util.Collections.singletonList(url) : DownloadSource.INSTANCE.candidates(url);
+        return expectedSha256 == null ? DownloadSource.INSTANCE.withBackups(url) : DownloadSource.INSTANCE.candidates(url);
     }
 
     static boolean downloadCandidates(String original, List<String> sources, File destination, boolean resume,
@@ -307,6 +319,10 @@ public final class Downloader {
             Identity identity = loadIdentity(destination, resume, expectedSha256);
             LAST_FAILURE.remove();
             boolean hadCrawl = false;
+            java.util.Set<String> missing = new java.util.HashSet<>();
+            List<String> holders = new ArrayList<>(DownloadSource.INSTANCE.withBackups(original));
+            holders.retainAll(sources);
+            holders.add(original);
             for (int pass = 0; pass < 2; pass++) {
                 List<String> passSources = sources;
                 if (identity.source != null && strongETag(identity.etag)
@@ -320,6 +336,7 @@ public final class Downloader {
                 for (int i = 0; i < passSources.size(); i++) {
                     String source = passSources.get(i);
                     if (isCancelled(cancelled)) return Transfer.STOPPED;
+                    if (missing.contains(original) && (missing.contains(source) || !DownloadSource.INSTANCE.isBackup(source))) continue;
                     if (i > 0 || pass > 0) Log.i(TAG, "retrying " + original + " via " + source);
                     int sameSourceRetries = 0;
                     while (true) {
@@ -363,7 +380,8 @@ public final class Downloader {
                             }
                             break;
                         }
-                        if (result.outcome == Outcome.FATAL && source.equals(original)) {
+                        if (result.outcome == Outcome.FATAL) missing.add(source);
+                        if (result.outcome == Outcome.FATAL && missing.containsAll(holders)) {
                             LAST_REJECTED.set(true);
                             LAST_MISSING.set(true);
                             return Transfer.STOPPED;

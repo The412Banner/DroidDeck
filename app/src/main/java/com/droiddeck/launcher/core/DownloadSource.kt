@@ -2,6 +2,7 @@ package com.droiddeck.launcher.core
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.Log
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Proxy
@@ -11,6 +12,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import org.json.JSONObject
 
 object DownloadSource {
     const val MODE_AUTO = "auto"
@@ -44,6 +46,29 @@ object DownloadSource {
         "https://raw.githubusercontent.com/Droid-Deck/Drivers-CI/",
     )
 
+    /**
+     * Where the project's published files are kept under the same tags, for when its GitHub cannot be reached. {repo} stands for the
+     * repository: [files] is followed by tag/name, [lists] by a path on main, [releases] by the release details saved from GitHub.
+     */
+    data class Backup(val files: String, val lists: String, val releases: String)
+
+    private val DEFAULT_BACKUPS = listOf(
+        Backup(
+            "https://gitlab.com/api/v4/projects/droiddeck%2F{repo}/packages/generic/release-files/",
+            "https://gitlab.com/droiddeck/{repo}/-/raw/main/",
+            "https://gitlab.com/droiddeck/DroidDeck-CI/-/raw/main/releases/{repo}/",
+        ),
+    )
+    /** The website can name other backups, so moving the files needs no app update: {"backups": [{"files": "...", "lists": "...", "releases": "..."}]}. */
+    private const val BACKUP_POINTER = "https://droid-deck.dev/backup.json"
+    private const val KEY_BACKUPS = "backups"
+    @Volatile
+    private var backups = DEFAULT_BACKUPS
+    private val PROJECT_FILE = Regex("^https://github\\.com/Droid-Deck/([^/]+)/releases/download/(.+)$")
+    private val PROJECT_LIST = Regex("^https://raw\\.githubusercontent\\.com/Droid-Deck/([^/]+)/main/([^?]+)$")
+    private val PROJECT_TAG = Regex("^https://api\\.github\\.com/repos/Droid-Deck/([^/]+)/releases/tags/([^/?]+)$")
+    private val PROJECT_RELEASES = Regex("^https://api\\.github\\.com/repos/Droid-Deck/([^/]+)/releases(?:\\?(.*))?$")
+
     data class Mirror(val host: String, val api: Boolean)
 
     val MIRRORS = listOf(
@@ -65,7 +90,40 @@ object DownloadSource {
     fun init(context: Context) {
         app = context.applicationContext
         lastGood = prefs()?.getString(KEY_FASTEST, null)
+        prefs()?.getString(KEY_BACKUPS, null)?.let(::parseBackups)?.let { backups = it }
+        Thread(::refreshBackups, "backup-address").apply { isDaemon = true }.start()
     }
+
+    private fun refreshBackups() {
+        var connection: HttpURLConnection? = null
+        try {
+            connection = (URL(BACKUP_POINTER).openConnection(httpProxy() ?: Proxy.NO_PROXY) as HttpURLConnection).apply {
+                connectTimeout = 10_000
+                readTimeout = 10_000
+                setRequestProperty("User-Agent", UA)
+            }
+            if (connection.responseCode != 200) return
+            val text = connection.inputStream.bufferedReader().use { it.readText() }
+            backups = parseBackups(text) ?: return
+            prefs()?.edit()?.putString(KEY_BACKUPS, text)?.apply()
+        } catch (e: Exception) {
+            Log.i("DownloadSource", "backup address unchanged: $e")
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    internal fun parseBackups(text: String): List<Backup>? = runCatching {
+        val list = JSONObject(text).getJSONArray("backups")
+        (0 until list.length()).map { list.getJSONObject(it) }
+            .map { Backup(it.getString("files"), it.getString("lists"), it.getString("releases")) }
+            .takeIf { all ->
+                all.isNotEmpty() && all.flatMap { listOf(it.files, it.lists, it.releases) }
+                    .all { it.startsWith("https://") && it.endsWith("/") && it.none { c -> c.isWhitespace() } }
+            }
+    }.getOrNull()
+
+    fun backups(): List<Backup> = backups
 
     fun probe() {
         if (app == null || prefs()?.getString(KEY_MODE, MODE_AUTO) == MODE_DIRECT) return
@@ -126,9 +184,38 @@ object DownloadSource {
 
     fun isGithub(url: String): Boolean = GITHUB_HOSTS.any { url.startsWith("https://$it/") }
 
-    fun isCatalog(url: String): Boolean = CATALOGS.any { url.startsWith(it) }
+    fun isCatalog(url: String): Boolean = CATALOGS.any { url.startsWith(it) } || backups.any { isBackupList(it, url) }
 
-    fun candidates(target: String): List<String> {
+    /** The backups' copies of a file, list or release lookup of the project; empty for any other address. */
+    fun backups(target: String): List<String> = backups.mapNotNull { copy(it, target) }
+
+    private fun copy(backup: Backup, target: String): String? {
+        PROJECT_FILE.find(target)?.let { return backup.files.of(it) + it.groupValues[2] }
+        PROJECT_LIST.find(target)?.let { return backup.lists.of(it) + it.groupValues[2] }
+        PROJECT_TAG.find(target)?.let { return backup.releases.of(it) + "tags/${it.groupValues[2]}.json" }
+        PROJECT_RELEASES.find(target)?.let {
+            val page = Regex("(?:^|&)page=(\\d+)").find(it.groupValues[2])?.groupValues?.get(1)?.toInt() ?: 1
+            return backup.releases.of(it) + if (page <= 1) "all.json" else "none.json"
+        }
+        return null
+    }
+
+    private fun String.of(match: MatchResult): String = replace("{repo}", match.groupValues[1])
+
+    fun isBackup(source: String): Boolean = backups.any { b ->
+        b.files.substringBefore("{repo}") in source || isBackupList(b, source)
+    }
+
+    private fun isBackupList(b: Backup, source: String): Boolean =
+        source.startsWith(b.lists.substringBefore("{repo}")) || source.startsWith(b.releases.substringBefore("{repo}"))
+
+    /** [target] and its backups, without the mirrors. */
+    fun withBackups(target: String): List<String> = listOf(target) + backups(target)
+
+    /** The backups come last, each followed by its own mirrors for networks that cannot reach GitHub itself. */
+    fun candidates(target: String): List<String> = routes(target) + backups(target).flatMap(::routes)
+
+    private fun routes(target: String): List<String> {
         if (isCatalog(target) || target.startsWith("https://api.github.com/")) return listOf(target)
         val prefs = prefs() ?: return listOf(target)
         if (!isGithub(target)) return listOf(target)

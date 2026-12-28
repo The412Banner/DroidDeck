@@ -172,7 +172,7 @@ class DownloaderResumeTest {
         val url = "https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases"
         assertEquals(listOf(url), DownloadSource.candidates(url))
         val catalog = "https://raw.githubusercontent.com/Droid-Deck/DroidDeck-CI/main/catalog.json"
-        assertEquals(listOf(catalog), DownloadSource.candidates(catalog))
+        assertEquals(DownloadSource.withBackups(catalog), DownloadSource.candidates(catalog))
     }
 
 

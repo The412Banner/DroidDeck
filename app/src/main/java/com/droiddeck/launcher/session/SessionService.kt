@@ -1552,6 +1552,10 @@ class SessionService : Service() {
         }
         ComponentUpdater.fexLinux(this)?.let { guest.addAll(FexCatalog.environment(it)) }
         if (DownloadSource.mode(this) == DownloadSource.MODE_DIRECT) guest.add("DD_DIRECT_DOWNLOADS=1")
+        DownloadSource.backups().let { all ->
+            guest.add("DD_BACKUP_FILES=" + all.joinToString(" ") { it.files })
+            guest.add("DD_BACKUP_RELEASES=" + all.joinToString(" ") { it.releases })
+        }
         if (SessionState.mode == MODE_STEAM) {
             guest.add("DD_GAMESCOPE_STRETCH_16X9=" + (if (SessionPrefs.stretch16x9(this)) "1" else "0"))
         }

@@ -2,12 +2,21 @@
 FEX_TAG=fex-2610-r5
 FEX_SHA256=0fc1ca2ba13817ad70d1ea157119a75c9c02446b57d166e6d676cce0807c19c4
 FEX_URL=https://github.com/Droid-Deck/DroidDeck-Components/releases/download/$FEX_TAG/fex.tzst
+BACKUPS=${DD_BACKUP_FILES:-}
+[ -n "$BACKUPS" ] || BACKUPS="https://gitlab.com/api/v4/projects/droiddeck%2F{repo}/packages/generic/release-files/"
 GITHUB_MIRRORS="https://gh-proxy.com https://gh-proxy.org https://ghproxy.net https://ghfast.top"
 
-# A release asset on github.com goes through the mirrors when the origin crawls.
+# A release asset on github.com goes through the mirrors when the origin crawls; the project's own also has a backup.
 github_sources() {
-  local url=$1 mirror
+  local url=$1 mirror backup repo
   echo "$url"
+  case $url in
+    https://github.com/Droid-Deck/*/releases/download/*)
+      repo=${url#https://github.com/Droid-Deck/}
+      repo=${repo%%/*}
+      for backup in $BACKUPS; do echo "${backup//"{repo}"/$repo}${url#*/releases/download/}"; done
+      ;;
+  esac
   [ -z "${DD_DIRECT_DOWNLOADS:-}" ] || return 0
   case $url in
     https://github.com/*)

@@ -13,6 +13,11 @@ import urllib.error
 import urllib.request
 
 RELEASES = "https://api.github.com/repos/%s/releases"
+PROJECT = "Droid-Deck/"
+BACKUP_FILES = (os.environ.get("DD_BACKUP_FILES") or
+                "https://gitlab.com/api/v4/projects/droiddeck%2F{repo}/packages/generic/release-files/").split()
+BACKUP_RELEASES = (os.environ.get("DD_BACKUP_RELEASES") or
+                   "https://gitlab.com/droiddeck/DroidDeck-CI/-/raw/main/releases/{repo}/").split()
 RELEASE_PAGE_SIZE = 15
 RELEASE_PAGES = 5
 NO_BUILD = 3
@@ -37,7 +42,34 @@ def log(*args):
     print("droiddeck-proton-extra:", *args, flush=True)
 
 
+def backups(url):
+    """The backups' copies of one of the project's own files or release lookups."""
+    api, web = "https://api.github.com/repos/" + PROJECT, "https://github.com/" + PROJECT
+    if url.startswith(web) and "/releases/download/" in url:
+        repo, _, path = url[len(web):].partition("/releases/download/")
+        return [base.replace("{repo}", repo) + path for base in BACKUP_FILES]
+    if url.startswith(api):
+        repo, _, rest = url[len(api):].partition("/releases")
+        if rest.startswith("/tags/"):
+            path = rest[1:] + ".json"
+        else:
+            page = re.search(r"[?&]page=(\d+)", rest)
+            path = "none.json" if page and int(page.group(1)) > 1 else "all.json"
+        return [base.replace("{repo}", repo) + path for base in BACKUP_RELEASES]
+    return []
+
+
 def fetch_json(url):
+    failure = None
+    for source in [url] + backups(url):
+        try:
+            return read_json(source)
+        except (OSError, ValueError) as error:
+            failure = failure or error
+    raise failure
+
+
+def read_json(url):
     req = urllib.request.Request(url, headers={
         "User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"})
     with urllib.request.urlopen(req, timeout=60) as r:
@@ -80,9 +112,10 @@ def release_asset(source, tag):
 
 def sources(url):
     """The tarball may come through a mirror; the release metadata it was picked from may not."""
+    own = [url] + backups(url)
     if not url.startswith("https://github.com/") or os.environ.get("DD_DIRECT_DOWNLOADS"):
-        return [url]
-    return [url] + [mirror + url for mirror in MIRRORS]
+        return own
+    return own + [mirror + url for mirror in MIRRORS]
 
 
 def measure(url, seconds=8):
@@ -99,10 +132,12 @@ def measure(url, seconds=8):
 
 def ranked(url, mirrors):
     """A tarball this size is worth measuring for: the first source to answer is not the fastest."""
-    candidates = sources(url) if mirrors else [url]
-    if len(candidates) == 1:
+    candidates = sources(url) if mirrors else [url] + backups(url)
+    if len(candidates) == 1 or not mirrors:
         return candidates
     rates = sorted(((measure(candidate), candidate) for candidate in candidates), reverse=True)
+    if any(rate and candidate == url for rate, candidate in rates):
+        rates.sort(key=lambda entry: entry[1] in backups(url))
     log("source %s (%d KB/s)" % (rates[0][1].split("/")[2], rates[0][0] / 1024))
     return [candidate for _, candidate in rates]
 
