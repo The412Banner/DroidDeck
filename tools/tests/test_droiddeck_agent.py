@@ -608,6 +608,7 @@ class AgentTest(unittest.TestCase):
         with patch.object(agent, "cdp_eval", return_value={"value": True}) as evaluate:
             self.assertTrue(agent.steam_ready(self.dir))
         self.assertIn("m_bIsInitialized", evaluate.call_args.args[1])
+        self.assertIn("GetServicesInitialized", evaluate.call_args.args[1])
         with patch.object(agent, "cdp_eval", return_value={"value": False}):
             self.assertFalse(agent.steam_ready(self.dir))
 

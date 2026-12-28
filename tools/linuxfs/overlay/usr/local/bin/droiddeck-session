@@ -2429,19 +2429,30 @@ case $mode in
       _dd_hand_off() {
         printf '%s\n' "$game" > "$DD_LAUNCH_DIR/steam-game.tmp" && mv -f "$DD_LAUNCH_DIR/steam-game.tmp" "$DD_LAUNCH_DIR/steam-game"
       }
+      _dd_superseded() {
+        local file id
+        for file in steam-game steam-game-next steam-game-taken; do
+          id=
+          { IFS= read -r id < "$DD_LAUNCH_DIR/$file"; } 2>/dev/null || true
+          [ -n "$id" ] && [ "$id" != "$game" ] && echo "== steam: $id was requested since; not launching $game" && return 0
+        done
+        return 1
+      }
+      rm -f "$DD_LAUNCH_DIR/steam-game-taken"
       _dd_end=$((SECONDS + 120))
       until [ "$(_dd_focused)" = 769 ] || [ "$SECONDS" -ge "$_dd_end" ]; do
         sleep 1
       done
       [ "${#game}" -gt 10 ] && shortcut=1
-      _dd_ready_end=$((SECONDS + 30))
-      while [ "$waited" -lt 30 ] && [ "$((_dd_ready_end - SECONDS))" -gt 0 ]; do
+      _dd_ready_end=$((SECONDS + 60))
+      while [ "$waited" -lt 60 ] && [ "$((_dd_ready_end - SECONDS))" -gt 0 ]; do
         timeout "$((_dd_ready_end - SECONDS))" /usr/local/bin/droiddeck-agent --steam-ready >/dev/null 2>&1 && break
         [ "$((_dd_ready_end - SECONDS))" -gt 1 ] || break
         sleep 1
         waited=$((waited + 1))
       done
       waited=0
+      _dd_superseded && return 0
       echo "== steam: interface up; launching the requested game $game"
       _dd_hand_off
       [ -n "$shortcut" ] || return 0
@@ -2460,6 +2471,8 @@ case $mode in
         echo "== steam: not a shortcut CGameID; not launching again"
       elif _dd_starting; then
         echo "== steam: the requested game started while waiting; not launching again"
+      elif _dd_superseded; then
+        return 0
       elif [ "$(_dd_focused)" = 769 ]; then
         echo "== steam: clearing the pending launch interstitial for $game (overview status $status)"
         /usr/local/bin/droiddeck-agent --steam-clear-pending-interstitial "$(((game >> 32) & 0xffffffff))" >/dev/null 2>&1 && return 0
@@ -2902,7 +2915,7 @@ case $mode in
     }
     requests=
     if [ -n "${DD_LAUNCH_DIR:-}" ] && [ -d "$DD_LAUNCH_DIR" ]; then
-      rm -f "$DD_LAUNCH_DIR/steam-stop" "$DD_LAUNCH_DIR/steam-game" "$DD_LAUNCH_DIR/steam-game.tmp" "$DD_LAUNCH_DIR/trainers-game" "$DD_LAUNCH_DIR/trainers-game.tmp"
+      rm -f "$DD_LAUNCH_DIR/steam-stop" "$DD_LAUNCH_DIR/steam-game" "$DD_LAUNCH_DIR/steam-game.tmp" "$DD_LAUNCH_DIR/steam-game-next" "$DD_LAUNCH_DIR/steam-game-taken" "$DD_LAUNCH_DIR/trainers-game" "$DD_LAUNCH_DIR/trainers-game.tmp"
       requests=1
     fi
     _dd_job_requests() {
@@ -3001,9 +3014,9 @@ case $mode in
               DD_TRAINERS="$trainers_list" DD_TRAINER_GAME="$trainers_target"
             fi
           fi
-          if [ -f "$DD_LAUNCH_DIR/steam-game" ]; then
-            game_id=$(cat "$DD_LAUNCH_DIR/steam-game" 2>/dev/null)
-            rm -f "$DD_LAUNCH_DIR/steam-game"
+          if [ -f "$DD_LAUNCH_DIR/steam-game" ] && mv -f "$DD_LAUNCH_DIR/steam-game" "$DD_LAUNCH_DIR/steam-game-next" 2>/dev/null; then
+            game_id=$(cat "$DD_LAUNCH_DIR/steam-game-next" 2>/dev/null)
+            mv -f "$DD_LAUNCH_DIR/steam-game-next" "$DD_LAUNCH_DIR/steam-game-taken" 2>/dev/null || true
             case $game_id in
               ''|0*|*[!0-9]*) echo "== steam: ignored invalid game launch request" ;;
               *)

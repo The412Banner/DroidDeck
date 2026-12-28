@@ -97,12 +97,32 @@ class SteamColdLaunchTest(unittest.TestCase):
         result = self.run_launch("413150", ready_status=1)
         self.assertEqual("413150", (self.launch_dir / "steam-game").read_text().strip())
         self.assertEqual(1, len(self.hand_offs(result)), result.stdout)
-        self.assertEqual(["1"] * 30, self.sleep_args.read_text().split())
+        self.assertEqual(["1"] * 60, self.sleep_args.read_text().split())
+
+    def test_a_newer_request_still_in_the_mailbox_replaces_the_held_launch(self):
+        (self.launch_dir / "steam-game").write_text("620\n")
+        result = self.run_launch("413150")
+        self.assertEqual("620", (self.launch_dir / "steam-game").read_text().strip())
+        self.assertEqual([], self.hand_offs(result), result.stdout)
+
+    def test_a_newer_request_already_taken_replaces_the_held_launch(self):
+        agent = self.bin / "droiddeck-agent"
+        agent.write_text(agent.read_text().replace(
+            "#!/bin/sh\n", "#!/bin/sh\necho 620 > \"$DD_LAUNCH_DIR/steam-game-taken\"\n", 1))
+        result = self.run_launch("413150")
+        self.assertFalse((self.launch_dir / "steam-game").exists())
+        self.assertEqual([], self.hand_offs(result), result.stdout)
+
+    def test_a_request_taken_before_the_hold_does_not_stop_it(self):
+        (self.launch_dir / "steam-game-taken").write_text("620\n")
+        result = self.run_launch("413150")
+        self.assertEqual("413150", (self.launch_dir / "steam-game").read_text().strip())
+        self.assertEqual(1, len(self.hand_offs(result)), result.stdout)
 
     def test_a_focus_change_does_not_end_the_readiness_wait(self):
         result = self.run_launch("413150", focus="769 4242", ready_status=1)
         self.assertEqual(1, len(self.hand_offs(result)), result.stdout)
-        self.assertEqual(["1"] * 30, self.sleep_args.read_text().split())
+        self.assertEqual(["1"] * 60, self.sleep_args.read_text().split())
 
     def test_a_game_still_starting_without_a_window_is_not_launched_twice(self):
         result = self.run_launch(SHORTCUT, running_after=1)

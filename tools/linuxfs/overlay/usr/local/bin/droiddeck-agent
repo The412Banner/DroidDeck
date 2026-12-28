@@ -1257,7 +1257,9 @@ def steam_shortcut_state(agent_dir, game_id, timeout=6):
 def steam_ready(agent_dir):
     expression = """(() => {
         const store = globalThis.appStore;
-        return !!store?.m_bIsInitialized && typeof globalThis.SteamClient?.Apps?.ContinueGameAction === 'function';
+        // Steam takes the focus back from a running game when its own start-up finishes after the launch.
+        return !!store?.m_bIsInitialized && globalThis.App?.GetServicesInitialized?.() !== false
+            && typeof globalThis.SteamClient?.Apps?.ContinueGameAction === 'function';
     })()"""
     return cdp_eval(agent_dir, expression, await_promise=False, timeout=3).get("value") is True
 
