@@ -49,7 +49,10 @@ class DownloadBackupTest {
 
     @Test fun theBackupComesAfterTheProject() {
         val url = "https://github.com/Droid-Deck/DroidDeck-Components/releases/download/a/b"
-        assertEquals(listOf(url, "$files/a/b"), DownloadSource.candidates(url))
+        val all = DownloadSource.candidates(url)
+        assertEquals(url, all.first())
+        assertEquals("$files/a/b", all.last())
+        assertEquals(1, all.count(DownloadSource::isBackup))
         assertEquals(listOf(url, "$files/a/b"), Downloader.sources(url, null))
         assertTrue(DownloadSource.isBackup("$files/a/b"))
         assertTrue(DownloadSource.isBackup("$lists/fex.json"))

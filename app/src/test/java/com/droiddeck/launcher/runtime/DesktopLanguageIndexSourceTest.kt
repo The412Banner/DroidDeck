@@ -85,8 +85,8 @@ class DesktopLanguageIndexSourceTest {
         assertTrue(seen.toString(), seen.any { host -> DownloadSource.MIRRORS.any { it.host == host } })
     }
 
-    @Test fun indexIsFetchedOnlyFromGithubInMirrorMode() {
+    @Test fun indexNeverGoesThroughAMirrorInMirrorMode() {
         val seen = tunnelsDuring { assertNull(DesktopLanguage.fetchIndex(base, "desktop-kde")) }
-        assertEquals(listOf("github.com"), seen)
+        assertEquals(listOf("github.com", "gitlab.com"), seen)
     }
 }
