@@ -1662,6 +1662,8 @@ class HostedHelper(threading.Thread):
     """A session helper that runs as a thread here, without a Python of its own (6 to 10 MB). Its failure ends only it."""
     running = {}
     lock = threading.Lock()
+    # A thread that imports gi.repository.Gio while another one is loading it can break Gio's types for the whole process.
+    loading = threading.Lock()
 
     def __init__(self, program, argv):
         super().__init__(daemon=True, name=program[len("droiddeck-"):])
@@ -1695,7 +1697,8 @@ class HostedHelper(threading.Thread):
             path = Path(__file__).resolve().with_name(self.program)
             loader = importlib.machinery.SourceFileLoader(self.program.replace("-", "_"), str(path))
             module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-            loader.exec_module(module)
+            with self.loading:
+                loader.exec_module(module)
             status = module.main(self.argv, self.stopping) if HOSTED[self.program] else module.main(self.argv)
         except SystemExit as e:
             status = e.code

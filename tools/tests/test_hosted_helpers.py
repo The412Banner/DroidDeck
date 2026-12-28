@@ -39,6 +39,21 @@ def main(argv, stopping):
     time.sleep(60)
 """
 
+LOADING = """
+from pathlib import Path
+import time
+
+here = Path(__file__).parent
+(here / (Path(__file__).name + '.loading')).touch()
+while not (here / 'go').exists():
+    time.sleep(0.01)
+(here / (Path(__file__).name + '.loaded')).touch()
+
+
+def main(argv, stopping=None):
+    pass
+"""
+
 CRASHING = """
 def main(argv):
     raise RuntimeError('login1 broke')
@@ -136,6 +151,17 @@ class HostedHelperTest(unittest.TestCase):
         self.ask(kind='host', program='droiddeck-login1', argv=[])
         wait_for(self, lambda: 'droiddeck-login1 ended' in self.log.read_text(), 'the failure was not logged')
         self.assertTrue(self.ask(kind='ping')['ok'])
+
+    def test_two_helpers_do_not_load_at_the_same_time(self):
+        self.start(login1=LOADING, pace=LOADING)
+        self.assertTrue(self.ask(kind='host', program='droiddeck-login1', argv=[])['ok'])
+        wait_for(self, (self.root / 'droiddeck-login1.loading').exists, 'login1 did not start to load')
+        self.assertTrue(self.ask(kind='host', program='droiddeck-pace-cores', argv=[])['ok'])
+        time.sleep(0.3)
+        self.assertFalse((self.root / 'droiddeck-pace-cores.loading').exists())
+        (self.root / 'go').touch()
+        for program in ('droiddeck-login1', 'droiddeck-pace-cores'):
+            wait_for(self, (self.root / (program + '.loaded')).exists, program + ' did not load')
 
     def test_a_helper_runs_once_at_a_time_and_again_after_it_ended(self):
         self.start()
