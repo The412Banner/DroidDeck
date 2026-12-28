@@ -1,4 +1,5 @@
 #!/usr/bin/python3
+import contextlib
 import hashlib
 import io
 import json
@@ -1895,7 +1896,7 @@ def native_targets(steam_root, apps):
     return targets
 
 
-def linux_build_needs_fex(steam_root, app):
+def linux_build_needs_fex(steam_root, app, directory=None):
     entry = appinfo_entries(os.path.join(steam_root, "appcache", "appinfo.vdf"), [app]).get(app)
     if not entry or not entry["installdir"]:
         return False
@@ -1905,9 +1906,31 @@ def linux_build_needs_fex(steam_root, app):
         folder = os.path.join(os.path.dirname(manifest), "common", entry["installdir"])
         found = [path for path in (os.path.join(folder, program) for program in programs) if os.path.isfile(path)]
         if os.path.isfile(manifest) and found:
-            fex = runpy.run_path(os.path.join(os.path.dirname(os.path.realpath(__file__)), "droiddeck-fex"))
-            return all(fex["needs_fex"](path) for path in found)
+            return installed_build_needs_fex(manifest, found, directory)
     return False
+
+
+def installed_build_needs_fex(manifest, programs, directory=None):
+    """Remembered per installed build: a game started by a script has its whole folder looked through."""
+    try:
+        with open(manifest, encoding="utf-8", errors="replace") as f:
+            tokens = tokenize(f.read())
+    except OSError:
+        tokens = []
+    build = manifest_number(tokens, "buildid") if manifest_flags(tokens) == FULLY_INSTALLED else 0
+    key = [build, manifest_number(tokens, "LastUpdated"), programs]
+    path = state_path("needs-fex.json", directory)
+    known = read_json(path)
+    entry = known.get(manifest)
+    if build and isinstance(entry, dict) and entry.get("key") == key:
+        return entry.get("fex") is True
+    fex = runpy.run_path(os.path.join(os.path.dirname(os.path.realpath(__file__)), "droiddeck-fex"))
+    unread = []
+    needed = all(fex["needs_fex"](program, unread) for program in programs)
+    if build and not unread:
+        with contextlib.suppress(OSError):
+            write_json(path, dict(known, **{manifest: {"key": key, "fex": needed}}))
+    return needed
 
 
 def manifest_text(appid, name, installdir, bare=False):
@@ -2759,7 +2782,7 @@ def register_default(config_path, apps=(), protect=(), default=None, catalog=Non
         changes, auto = plan_mapping(
             current, apps, names, default, followers(state, current), native, picks,
             overrides, managed, native_choices, tool_platforms(steam_root), removed,
-            (lambda app: linux_build_needs_fex(steam_root, app)) if linux_tool == FEX_TOOL else None,
+            (lambda app: linux_build_needs_fex(steam_root, app, directory)) if linux_tool == FEX_TOOL else None,
             valve_proton_picks(steam_root))
         set_mappings(tokens, mapping, changes)
         text = serialize(tokens)

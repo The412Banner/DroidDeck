@@ -79,6 +79,14 @@ X86 = {3: "i386", 62: "x86_64"}
 ARM = {40: "arm", 183: "arm64"}
 SCAN_DEPTH = 4
 SCAN_LIMIT = 4000
+DATA_SUFFIXES = frozenset((
+    "3ds acf ani asi asset assets avi bank bat bik blend bmp bnk bsp bundle cache cfg chroma com conf css csv "
+    "cur dat db dds dll dmx dsp ekv exe fbx fev fgd flac flt fnt frag fsb fx gif glsl gma h hlsl htm html icns "
+    "ico inf info ini jar jpeg jpg js json ktx lang lng log lst lua m4a manifest map mat mdb md mdl mesh mid mod "
+    "mov mp3 mp4 msi mtl nav nut obj ogg ogv opus otf pak pcf pck pdb pdf phy plist png psd pyc py raw res "
+    "resource ress rtf sav shader snd srt strings swf tga tif tiff tmx toml ttc ttf txt ui unity3d usm vbf vcs "
+    "vdf vert vfont vmf vmt vpk vtf vtx vvd wad wav webm webp wem wma wmv xml xnb xsb xwb yaml yml zip"
+).split())
 MODES = ("auto", "on", "off")
 STEAM_VERBS = ("run", "waitforexitandrun")
 ESCAPE = re.compile(rb"\\([0-7]{3})")
@@ -640,11 +648,13 @@ def prepare(app=SNIPER_APPID):
         return fex
 
 
-def elf_arch(path):
+def elf_arch(path, unread=None):
     try:
         with open(path, "rb") as f:
             head = f.read(20)
-    except OSError:
+    except OSError as error:
+        if unread is not None and not (isinstance(error, FileNotFoundError) and os.path.islink(path)):
+            unread.append(path)
         return None
     if len(head) < 20 or head[:4] != b"\x7fELF":
         return None
@@ -652,31 +662,45 @@ def elf_arch(path):
     return X86.get(machine) or ARM.get(machine) or "other"
 
 
-def scan(folder):
-    counts = {"x86": 0, "arm": 0}
+def scan_files(folder, unread=None):
     seen = 0
     base = folder.rstrip("/").count("/")
-    for directory, dirs, files in os.walk(folder):
+    for directory, dirs, files in os.walk(folder, onerror=None if unread is None else unread.append):
         if directory.count("/") - base >= SCAN_DEPTH:
             dirs[:] = []
         for name in files:
             seen += 1
             if seen > SCAN_LIMIT:
-                return counts
-            arch = elf_arch(os.path.join(directory, name))
+                return
+            yield directory, name
+
+
+def scan(folder, unread=None):
+    """How many x86 and ARM programs a folder holds. Opening a file on a memory card takes milliseconds, so
+    files whose names say they are game data are only opened when nothing else is a program."""
+    counts = {"x86": 0, "arm": 0}
+    likely, data = [], []
+    for directory, name in scan_files(folder, unread):
+        suffix = os.path.splitext(name)[1][1:].lower()
+        (data if suffix in DATA_SUFFIXES else likely).append(os.path.join(directory, name))
+    for paths in (likely, data):
+        for path in paths:
+            arch = elf_arch(path, unread)
             if arch in X86.values():
                 counts["x86"] += 1
             elif arch in ARM.values():
                 counts["arm"] += 1
+        if any(counts.values()):
+            break
     return counts
 
 
-def needs_fex(path):
-    arch = elf_arch(path)
+def needs_fex(path, unread=None):
+    arch = elf_arch(path, unread)
     if arch is not None:
         return arch in X86.values()
     folder = path if os.path.isdir(path) else os.path.dirname(os.path.abspath(path))
-    counts = scan(folder)
+    counts = scan(folder, unread)
     return counts["x86"] > 0 and counts["arm"] == 0
 
 

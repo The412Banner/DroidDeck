@@ -170,6 +170,90 @@ class ArchitectureTest(FexTestCase):
         self.assertTrue(FEX["needs_fex"](str(game / "bin/game.x86_64")))
         self.assertFalse(FEX["needs_fex"](str(game / "bin/game.arm64")))
 
+    def test_a_scripts_game_data_is_opened_only_when_no_program_was_found(self):
+        game = self.tmp / "game"
+        script = self.write(game / "start.sh", "#!/bin/bash\n")
+        data = [self.write(game / ("data/part%d.vpk" % i), "x" * 64) for i in range(5)]
+        self.write(game / "bin/engine.so.1.2", elf(62), 0o755)
+        opened = []
+        real = FEX["elf_arch"]
+        with mock.patch.dict(G, {"elf_arch": lambda path, unread=None: opened.append(str(path)) or real(path, unread)}):
+            self.assertTrue(FEX["needs_fex"](str(script)))
+        self.assertFalse({str(path) for path in data} & set(opened))
+        (game / "bin/engine.so.1.2").unlink()
+        self.write(data[0], elf(62), 0o755)
+        self.assertTrue(FEX["needs_fex"](str(script)))
+
+    def test_an_arm_program_counts_whatever_its_name(self):
+        game = self.tmp / "game"
+        script = self.write(game / "start.sh", "#!/bin/bash\n")
+        self.write(game / "helper", elf(62), 0o755)
+        self.assertTrue(FEX["needs_fex"](str(script)))
+        self.write(game / "Game.release", elf(183), 0o755)
+        self.assertFalse(FEX["needs_fex"](str(script)))
+
+    def test_a_folder_is_looked_through_once_per_installed_build(self):
+        manifest = self.steam / "steamapps/appmanifest_620.acf"
+        script = self.write(self.steam / "steamapps/common/Portal 2/portal2.sh", "#!/bin/bash\n")
+        program = self.write(script.parent / "portal2_linux", elf(62), 0o755)
+        compat, state = runpy.run_path(str(BIN / "steam-compatibility")), self.tmp / "compat"
+        state.mkdir()
+
+        def installed(flags, build, updated=1):
+            manifest.write_text('"AppState"\n{\n\t"StateFlags"\t"%d"\n\t"buildid"\t"%d"\n\t"LastUpdated"\t"%d"\n}\n'
+                                % (flags, build, updated))
+
+        def needed():
+            return compat["installed_build_needs_fex"](str(manifest), [str(script)], str(state))
+        installed(4, 1)
+        self.assertTrue(needed())
+        self.write(program, elf(183), 0o755)
+        self.assertTrue(needed())
+        installed(4, 2)
+        self.assertFalse(needed())
+        installed(4, 2, 7)
+        self.write(program, elf(62), 0o755)
+        self.assertTrue(needed())
+        self.write(program, elf(183), 0o755)
+        installed(4, 2)
+        self.assertFalse(needed())
+        installed(1026, 2)
+        self.write(program, elf(62), 0o755)
+        self.assertTrue(needed())
+        installed(4, 2)
+        self.assertFalse(needed())
+
+    def test_an_answer_is_kept_only_when_every_file_could_be_read(self):
+        manifest = self.write(self.steam / "steamapps/appmanifest_620.acf",
+                              '"AppState" { "StateFlags" "4" "buildid" "1" "LastUpdated" "1" }')
+        script = self.write(self.steam / "steamapps/common/Portal 2/portal2.sh", "#!/bin/bash")
+        self.write(script.parent / "helper", elf(183), 0o755)
+        self.write(script.parent / "portal2_linux", elf(62), 0o755)
+        (script.parent / "gone").symlink_to("nowhere")
+        compat, state = runpy.run_path(str(BIN / "steam-compatibility")), self.tmp / "compat"
+        state.mkdir()
+
+        def needed():
+            return compat["installed_build_needs_fex"](str(manifest), [str(script)], str(state))
+        real = open
+
+        def failing(path, *args, **kwargs):
+            if str(path).endswith("/helper"):
+                raise error
+            return real(path, *args, **kwargs)
+        for error in (OSError(5, "Input/output error"), FileNotFoundError(2, "No such file or directory")):
+            with mock.patch("builtins.open", failing):
+                self.assertTrue(needed())
+            self.assertFalse((state / "needs-fex.json").exists())
+        self.assertFalse(needed())
+        self.assertTrue((state / "needs-fex.json").exists())
+        (state / "needs-fex.json").unlink()
+
+        def full(path, value):
+            raise OSError(28, "No space left on device")
+        with mock.patch.dict(compat["installed_build_needs_fex"].__globals__, {"write_json": full}):
+            self.assertFalse(needed())
+
     def test_the_scan_stops_at_its_depth(self):
         game = self.tmp / "deep"
         self.write(game / "a/b/c/d/e/game", elf(62), 0o755)
