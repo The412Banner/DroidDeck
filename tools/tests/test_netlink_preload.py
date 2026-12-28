@@ -12,10 +12,16 @@ PRELOAD = Path(__file__).resolve().parents[1] / "linuxfs/preload"
 SHIM = r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -27,7 +33,7 @@ SHIM = r"""
 
 static pthread_mutex_t *netlink_mutex;
 static __thread int probe_mode;
-static __thread unsigned probe_counts[5];
+static __thread unsigned probe_counts[6];
 
 void test_probe_begin(int capture) {
     memset(probe_counts, 0, sizeof(probe_counts));
@@ -43,7 +49,10 @@ int pthread_mutex_lock(pthread_mutex_t *mutex) {
     static int (*real)(pthread_mutex_t *);
     if (!real) real = dlsym(RTLD_NEXT, "pthread_mutex_lock");
     if (probe_mode == 1) netlink_mutex = mutex;
-    if (probe_mode == 2 && mutex == netlink_mutex) probe_counts[0]++;
+    if (probe_mode == 2) {
+        if (mutex == netlink_mutex) probe_counts[0]++;
+        probe_counts[5]++;
+    }
     return real(mutex);
 }
 
@@ -84,12 +93,61 @@ int getsockopt(int fd, int level, int option, void *value, socklen_t *len) {
     return real(fd, level, option, value, len);
 }
 
+static __thread char fixture_path[4096];
+
+static const char *table_fixture(const char *path) {
+    const char *directory = getenv("NETLINK_TEST_TABLES");
+    if (!directory || !path || strncmp(path, "/proc/net/", 10)) return path;
+    snprintf(fixture_path, sizeof(fixture_path), "%s/%s", directory, path + 10);
+    return access(fixture_path, F_OK) == 0 ? fixture_path : path;
+}
+
 FILE *fopen(const char *path, const char *mode) {
     static FILE *(*real)(const char *, const char *);
     if (!real) real = dlsym(RTLD_NEXT, "fopen");
     const char *snapshot = getenv("NETLINK_TEST_SNAPSHOT");
     if (snapshot && !strcmp(path, "/etc/droiddeck-net")) path = snapshot;
-    return real(path, mode);
+    return real(table_fixture(path), mode);
+}
+
+static int denied(const char *path) {
+    const char *prefixes = getenv("NETLINK_TEST_DENIED");
+    if (!prefixes || !path) return 0;
+    for (const char *prefix = prefixes; *prefix;) {
+        size_t length = strcspn(prefix, ":");
+        if (length && !strncmp(path, prefix, length)) {
+            errno = EACCES;
+            return 1;
+        }
+        prefix += length + (prefix[length] == ':');
+    }
+    return 0;
+}
+
+int open(const char *path, int flags, ...) {
+    static int (*real)(const char *, int, ...);
+    if (!real) real = dlsym(RTLD_NEXT, "open");
+    va_list ap;
+    va_start(ap, flags);
+    mode_t mode = va_arg(ap, mode_t);
+    va_end(ap);
+    return denied(path) ? -1 : real(table_fixture(path), flags, mode);
+}
+
+int __open_2(const char *path, int flags) {
+    static int (*real)(const char *, int);
+    if (!real) real = dlsym(RTLD_NEXT, "__open_2");
+    return denied(path) ? -1 : real(table_fixture(path), flags);
+}
+
+int openat(int dirfd, const char *path, int flags, ...) {
+    static int (*real)(int, const char *, int, ...);
+    if (!real) real = dlsym(RTLD_NEXT, "openat");
+    va_list ap;
+    va_start(ap, flags);
+    mode_t mode = va_arg(ap, mode_t);
+    va_end(ap);
+    return denied(path) ? -1 : real(dirfd, table_fixture(path), flags, mode);
 }
 
 int close_range(unsigned int first, unsigned int last, int flags) {
@@ -99,6 +157,74 @@ int close_range(unsigned int first, unsigned int last, int flags) {
 void closefrom(int first) {
     syscall(SYS_close_range, (long)first, (long)~0u, 0L, 0L, 0L, 0L);
 }
+
+static int kernel_answer(unsigned long request, struct ifreq *ifr) {
+    const char *links = getenv("NETLINK_TEST_KERNEL_LINKS");
+    if (links && !strcmp(links, "refused")) links = NULL;
+    char name[IFNAMSIZ];
+    int index, length;
+    while (links && sscanf(links, "%15[^=]=%d%n", name, &index, &length) == 2) {
+        if (request == SIOCGIFINDEX && !strcmp(name, ifr->ifr_name)) {
+            ifr->ifr_ifindex = index;
+            return 0;
+        }
+        if (request == SIOCGIFNAME && index == ifr->ifr_ifindex) {
+            strcpy(ifr->ifr_name, name);
+            return 0;
+        }
+        links += length + (links[length] == ',');
+    }
+    errno = links ? ENODEV : EACCES;
+    return -1;
+}
+
+int ioctl(int fd, unsigned long request, ...) {
+    static int (*real)(int, unsigned long, ...);
+    if (!real) real = dlsym(RTLD_NEXT, "ioctl");
+    va_list ap;
+    va_start(ap, request);
+    void *argument = va_arg(ap, void *);
+    va_end(ap);
+    if (request == SIOCGIFINDEX || request == SIOCGIFNAME) return kernel_answer(request, argument);
+    return real(fd, request, argument);
+}
+
+long syscall(long number, ...) {
+    static long (*real)(long, ...);
+    if (!real) real = dlsym(RTLD_NEXT, "syscall");
+    long values[6];
+    va_list ap;
+    va_start(ap, number);
+    for (int i = 0; i < 6; i++) values[i] = va_arg(ap, long);
+    va_end(ap);
+    if (number == SYS_ioctl && (values[1] == SIOCGIFINDEX || values[1] == SIOCGIFNAME))
+        return kernel_answer(values[1], (struct ifreq *)values[2]);
+    return real(number, values[0], values[1], values[2], values[3], values[4], values[5]);
+}
+
+int getifaddrs(struct ifaddrs **list) {
+    (void)list;
+    errno = EACCES;
+    return -1;
+}
+
+struct if_nameindex *if_nameindex(void) {
+    errno = EACCES;
+    return NULL;
+}
+
+unsigned int if_nametoindex(const char *name) {
+    (void)name;
+    errno = EACCES;
+    return 0;
+}
+
+char *if_indextoname(unsigned int index, char name[IF_NAMESIZE]) {
+    (void)index;
+    (void)name;
+    errno = EACCES;
+    return NULL;
+}
 """
 
 PROGRAM = r"""
@@ -107,14 +233,17 @@ PROGRAM = r"""
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <net/if.h>
+#include <netpacket/packet.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -135,6 +264,73 @@ static int route_socket(void) {
     require(descriptor >= 0, "socket");
     require(bind(descriptor, (struct sockaddr *)&address, sizeof(address)) == 0, "bind");
     return descriptor;
+}
+
+static void proc_net_test(int denied, int sealed) {
+    static const char *const tables[] = {"/proc/net/tcp", "/proc/net/tcp6", "/proc/net/udp", "/proc/net/udp6"};
+    char text[512], target[128], link[64];
+    for (unsigned i = 0; i < sizeof(tables) / sizeof(tables[0]); i++) {
+        int descriptor = i % 2 ? openat(AT_FDCWD, tables[i], O_RDONLY | O_CLOEXEC) : open(tables[i], O_RDONLY | O_CLOEXEC);
+        require(descriptor >= 0, "socket table opens");
+        require(fcntl(descriptor, F_GETFD) & FD_CLOEXEC, "socket table keeps close-on-exec");
+        snprintf(link, sizeof(link), "/proc/self/fd/%d", descriptor);
+        ssize_t length = readlink(link, target, sizeof(target) - 1);
+        require(length > 0, "socket table target");
+        target[length] = 0;
+        require((strncmp(target, "/memfd:droiddeck-net", 20) == 0) == denied, "synthesized only when denied");
+        if (denied) {
+            if (sealed) {
+                require(fcntl(descriptor, F_GET_SEALS) & F_SEAL_WRITE, "socket table is sealed");
+                require(write(descriptor, "x", 1) < 0 && errno == EPERM, "sealed socket table rejects writes");
+            } else {
+                require((fcntl(descriptor, F_GETFL) & O_ACCMODE) == O_RDONLY, "socket table is read-only");
+                require(write(descriptor, "x", 1) < 0 && errno == EBADF, "socket table rejects writes");
+            }
+            ssize_t total = read(descriptor, text, sizeof(text) - 1);
+            require(total > 0, "socket table read");
+            text[total] = 0;
+            require(strstr(text, "local_address") && strchr(text, '\n') == text + total - 1, "header without sockets");
+        }
+        close(descriptor);
+    }
+    if (denied) {
+        require(open("/proc/net/tcp", O_WRONLY) < 0 && errno == EACCES, "socket table writes stay denied");
+        require(open("/proc/net/netstat", O_RDONLY) < 0 && errno == EACCES, "other tables stay denied");
+        require(open("/proc/net/tcp", O_RDONLY | O_DIRECTORY) < 0 && errno == EACCES, "directory opens stay denied");
+    }
+}
+
+static const char *table_source(int descriptor) {
+    char link[64], target[4096];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", descriptor);
+    ssize_t length = readlink(link, target, sizeof(target) - 1);
+    require(length > 0, "route table target");
+    target[length] = 0;
+    return strncmp(target, "/memfd:droiddeck-net", 20) == 0 ? "link" : "real";
+}
+
+static void route_tables_test(void) {
+    static const char *const tables[] = {"/proc/net/route", "/proc/net/ipv6_route"};
+    static const char *const gateways[] = {"\t00000000\t0101A8C0\t0003\t", "20010db8000000000000000000000001 "};
+    char text[4096];
+    for (unsigned i = 0; i < 2; i++) {
+        FILE *stream = fopen(tables[i], "r");
+        require(stream != NULL, "route table fopen");
+        const char *source = table_source(fileno(stream));
+        size_t total = fread(text, 1, sizeof(text) - 1, stream);
+        text[total] = 0;
+        require((fcntl(fileno(stream), F_GETFL) & O_ACCMODE) == O_RDONLY, "route table stream is read-only");
+        require(fwrite("X", 1, 1, stream) == 0, "route table stream refuses writes");
+        require(strcmp(source, "link") || strstr(text, gateways[i]), "link table lists the default gateway");
+        printf("%s ", source);
+        fclose(stream);
+        int descriptor = i ? openat(AT_FDCWD, tables[i], O_RDONLY | O_CLOEXEC) : open(tables[i], O_RDONLY | O_CLOEXEC);
+        require(descriptor >= 0, "route table open");
+        require(fcntl(descriptor, F_GETFD) & FD_CLOEXEC, "route table keeps close-on-exec");
+        printf("%s ", table_source(descriptor));
+        close(descriptor);
+    }
+    printf("\n");
 }
 
 static unsigned port_of(int descriptor) {
@@ -302,7 +498,7 @@ static void (*probe_end)(unsigned *);
 
 static void *ordinary_traffic(void *argument) {
     int kind = (int)(uintptr_t)argument;
-    unsigned counts[5];
+    unsigned counts[6];
     probe_begin(0);
     int listener = socket(AF_INET, kind, 0);
     int client = socket(AF_INET, kind, 0);
@@ -380,6 +576,7 @@ static void *ordinary_traffic(void *argument) {
     require(counts[2] == (unsigned)rounds, "ordinary traffic has only requested getpeername");
     require(counts[3] == 0, "ordinary traffic avoids restoration fstat");
     require(counts[4] == (unsigned)rounds * 3, "ordinary socket options use one syscall each");
+    require(counts[5] == 0, "ordinary traffic avoids preload mutex locks");
     close(pipes[0]);
     close(pipes[1]);
     close(client);
@@ -392,7 +589,7 @@ static void hotpath_test(int active) {
     probe_begin = dlsym(RTLD_DEFAULT, "test_probe_begin");
     probe_end = dlsym(RTLD_DEFAULT, "test_probe_end");
     require(probe_begin && probe_end, "probe symbols");
-    unsigned counts[5];
+    unsigned counts[6];
     probe_begin(1);
     int descriptor = route_socket();
     probe_end(counts);
@@ -409,6 +606,53 @@ static void hotpath_test(int active) {
         usable(descriptor);
         close(descriptor);
     }
+}
+
+static void transferred_test(const char *mode);
+
+static void scm_rights_ntsync_test(void) {
+    probe_begin = dlsym(RTLD_DEFAULT, "test_probe_begin");
+    probe_end = dlsym(RTLD_DEFAULT, "test_probe_end");
+    require(probe_begin && probe_end, "probe symbols");
+    int transport[2], pipes[2];
+    require(socketpair(AF_UNIX, SOCK_DGRAM, 0, transport) == 0, "rights transport");
+    require(pipe(pipes) == 0, "rights pipe");
+    char byte = 'p';
+    struct iovec part = {.iov_base = &byte, .iov_len = 1};
+    union {
+        struct cmsghdr align;
+        unsigned char bytes[CMSG_SPACE(sizeof(int))];
+    } control;
+    memset(&control, 0, sizeof(control));
+    struct msghdr out = {.msg_iov = &part, .msg_iovlen = 1,
+                         .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes)};
+    struct cmsghdr *hdr = CMSG_FIRSTHDR(&out);
+    hdr->cmsg_level = SOL_SOCKET;
+    hdr->cmsg_type = SCM_RIGHTS;
+    hdr->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(hdr), &pipes[0], sizeof(int));
+    require(sendmsg(transport[0], &out, 0) == 1, "send pipe fd");
+
+    char got = 0;
+    part.iov_base = &got;
+    struct msghdr in = {.msg_iov = &part, .msg_iovlen = 1,
+                        .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes)};
+    unsigned counts[6];
+    probe_begin(0);
+    require(recvmsg(transport[1], &in, 0) == 1 && got == 'p', "recv pipe fd");
+    probe_end(counts);
+    require(counts[1] == 0, "non-socket SCM_RIGHTS skips getsockname under DD_SYNC=1");
+    hdr = CMSG_FIRSTHDR(&in);
+    require(hdr && hdr->cmsg_level == SOL_SOCKET && hdr->cmsg_type == SCM_RIGHTS, "received pipe cmsg");
+    int recvd = -1;
+    memcpy(&recvd, CMSG_DATA(hdr), sizeof(recvd));
+    require(recvd >= 0, "received pipe fd");
+    close(recvd);
+    close(pipes[0]);
+    close(pipes[1]);
+    close(transport[0]);
+    close(transport[1]);
+    transferred_test("received");
 }
 
 static void transferred_test(const char *mode) {
@@ -609,6 +853,13 @@ static void batch_test(int oversized) {
     close(descriptor);
 }
 
+static unsigned groups_of(int descriptor) {
+    struct sockaddr_nl address;
+    socklen_t length = sizeof(address);
+    require(getsockname(descriptor, (struct sockaddr *)&address, &length) == 0, "getsockname");
+    return address.nl_groups;
+}
+
 static void inherited_test(int argc, char **argv) {
     require(argc == 6, "inherited arguments");
     int descriptor = atoi(argv[2]), closed = atoi(argv[4]), datagram = atoi(argv[5]);
@@ -616,6 +867,7 @@ static void inherited_test(int argc, char **argv) {
     require(fcntl(closed, F_GETFD) == -1 && errno == EBADF, "cloexec descriptor closed");
     require(port_of(descriptor) == port && !(fcntl(descriptor, F_GETFD) & FD_CLOEXEC),
             "inherited bound port");
+    require(groups_of(descriptor) == RTMGRP_LINK, "membership survives exec");
     socket_info(descriptor, SOCK_RAW);
     socket_info(datagram, SOCK_DGRAM);
     require(fcntl(datagram, F_GETFL) & O_NONBLOCK, "inherited nonblocking flag");
@@ -640,6 +892,9 @@ static void exec_test(const char *program, int forked) {
     int enabled = 1;
     require(setsockopt(descriptor, SOL_NETLINK, NETLINK_CAP_ACK, &enabled, sizeof(enabled)) == 0,
             "inherited cap ack");
+    int group = RTNLGRP_LINK;
+    require(setsockopt(descriptor, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &group, sizeof(group)) == 0,
+            "inherited membership");
     unsigned port = port_of(descriptor);
     int alias = fcntl(descriptor, F_DUPFD, 100);
     int closed = fcntl(descriptor, F_DUPFD_CLOEXEC, 200);
@@ -718,8 +973,8 @@ static void ack_test(const char *mode) {
 static void options_test(void) {
     int descriptor = route_socket();
     int group = RTNLGRP_LINK;
-    require(setsockopt(descriptor, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &group, sizeof(group)) == -1
-            && errno == EACCES, "membership denied");
+    require(setsockopt(descriptor, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &group, sizeof(group)) == 0,
+            "membership accepted");
     require(setsockopt(descriptor, SOL_NETLINK, NETLINK_PKTINFO, &group, sizeof(group)) == -1
             && errno == ENOPROTOOPT, "unsupported option");
     require(setsockopt(descriptor, SOL_NETLINK, NETLINK_EXT_ACK, &group, sizeof(group)) == 0, "ext ack");
@@ -732,6 +987,44 @@ static void options_test(void) {
     unsigned char buffer[4096];
     require(recv(descriptor, buffer, sizeof(buffer), 0) == -1
             && (errno == EAGAIN || errno == EWOULDBLOCK), "receive times out");
+    close(descriptor);
+}
+
+static void subscribe_test(void) {
+    unsigned wanted = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR;
+    int descriptor = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    struct sockaddr_nl address = {.nl_family = AF_NETLINK, .nl_groups = wanted};
+    require(descriptor >= 0, "socket");
+    require(bind(descriptor, (struct sockaddr *)&address, sizeof(address)) == 0, "bind with groups");
+    require(groups_of(descriptor) == wanted, "bound groups");
+    int group = RTNLGRP_IPV4_ROUTE;
+    require(setsockopt(descriptor, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &group, sizeof(group)) == 0,
+            "add membership");
+    require(groups_of(descriptor) == (wanted | RTMGRP_IPV4_ROUTE), "added group");
+    group = RTNLGRP_LINK;
+    require(setsockopt(descriptor, SOL_NETLINK, NETLINK_DROP_MEMBERSHIP, &group, sizeof(group)) == 0,
+            "drop membership");
+    require(groups_of(descriptor) == ((wanted & ~RTMGRP_LINK) | RTMGRP_IPV4_ROUTE), "dropped group");
+    pid_t child = fork();
+    require(child >= 0, "membership fork");
+    if (child == 0) {
+        group = RTNLGRP_IPV4_ROUTE;
+        _exit(setsockopt(descriptor, SOL_NETLINK, NETLINK_DROP_MEMBERSHIP, &group, sizeof(group)) == 0
+              && groups_of(descriptor) == (wanted & ~RTMGRP_LINK) ? 0 : 1);
+    }
+    int status;
+    require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+            "membership child");
+    require(groups_of(descriptor) == (wanted & ~RTMGRP_LINK), "membership shared after fork");
+    group = 0;
+    require(setsockopt(descriptor, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &group, sizeof(group)) == -1
+            && errno == EINVAL, "group zero refused");
+    struct timeval timeout = {.tv_usec = 30000};
+    require(setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0, "receive timeout");
+    unsigned char buffer[4096];
+    require(recv(descriptor, buffer, sizeof(buffer), 0) == -1
+            && (errno == EAGAIN || errno == EWOULDBLOCK), "no unsolicited events");
+    usable(descriptor);
     close(descriptor);
 }
 
@@ -1035,11 +1328,48 @@ static void route_test(const char *destination) {
     close(descriptor);
 }
 
+static void interface_test(const char *name) {
+    struct ifaddrs *addresses;
+    unsigned packet = 0, scope = 0, listed = 0, table = 0;
+    require(getifaddrs(&addresses) == 0, "getifaddrs");
+    for (struct ifaddrs *entry = addresses; entry; entry = entry->ifa_next) {
+        if (strcmp(entry->ifa_name, name)) continue;
+        if (entry->ifa_addr->sa_family == AF_PACKET) packet = ((struct sockaddr_ll *)entry->ifa_addr)->sll_ifindex;
+        if (entry->ifa_addr->sa_family == AF_INET6 && ((struct sockaddr_in6 *)entry->ifa_addr)->sin6_scope_id)
+            scope = ((struct sockaddr_in6 *)entry->ifa_addr)->sin6_scope_id;
+    }
+    freeifaddrs(addresses);
+    struct if_nameindex *names = if_nameindex();
+    require(names != NULL, "if_nameindex");
+    for (struct if_nameindex *entry = names; entry->if_index; entry++)
+        if (!strcmp(entry->if_name, name)) listed = entry->if_index;
+    if_freenameindex(names);
+    unsigned index = if_nametoindex(name);
+    char back[IF_NAMESIZE] = "-", line[256], device[64];
+    require(if_indextoname(index, back) == back, "if_indextoname");
+    struct ifreq request = {0};
+    strcpy(request.ifr_name, name);
+    int descriptor = socket(AF_INET, SOCK_DGRAM, 0);
+    require(ioctl(descriptor, SIOCGIFINDEX, &request) == 0, "SIOCGIFINDEX");
+    close(descriptor);
+    FILE *stream = fdopen(open("/proc/net/if_inet6", O_RDONLY | O_CLOEXEC), "r");
+    require(stream != NULL, "if_inet6");
+    while (fgets(line, sizeof(line), stream)) {
+        unsigned value;
+        if (sscanf(line, "%*s %x %*s %*s %*s %63s", &value, device) == 2 && !strcmp(device, name)) table = value;
+    }
+    fclose(stream);
+    printf("%s %u %u %u %u %u %d ", back, index, packet, scope, listed, table, request.ifr_ifindex);
+    named_link_test(name, "terminated");
+    route_test("8.8.8.8");
+}
+
 int main(int argc, char **argv) {
     require(argc >= 2, "mode");
     if (!strcmp(argv[1], "ack") || !strcmp(argv[1], "error") || !strcmp(argv[1], "capped"))
         ack_test(argv[1]);
     else if (!strcmp(argv[1], "options")) options_test();
+    else if (!strcmp(argv[1], "subscribe")) subscribe_test();
     else if (!strcmp(argv[1], "dump")) dump_test();
     else if (!strcmp(argv[1], "send_timeout")) send_timeout_test(0);
     else if (!strcmp(argv[1], "nonblocking")) send_timeout_test(1);
@@ -1055,6 +1385,7 @@ int main(int argc, char **argv) {
         require(argc == 3, "hotpath arguments");
         hotpath_test(atoi(argv[2]));
     }
+    else if (!strcmp(argv[1], "scm_rights_ntsync")) scm_rights_ntsync_test();
     else if (!strcmp(argv[1], "transferred")) {
         require(argc == 3, "transfer arguments");
         transferred_test(argv[2]);
@@ -1082,13 +1413,55 @@ int main(int argc, char **argv) {
     }
     else if (!strcmp(argv[1], "range") || !strcmp(argv[1], "cloexec") || !strcmp(argv[1], "closefrom"))
         close_range_test(argv[1]);
+    else if (!strcmp(argv[1], "route_tables")) route_tables_test();
+    else if (!strcmp(argv[1], "proc_net")) proc_net_test(argc > 2 && strcmp(argv[2], "allowed"), argc > 2 && !strcmp(argv[2], "sealed"));
     else if (!strcmp(argv[1], "route")) {
         require(argc >= 3, "route destination");
         route_test(argv[2]);
+    } else if (!strcmp(argv[1], "interface")) {
+        for (int i = 2; i < argc; i += 2) {
+            if (i > 2) {
+                require(rename(argv[i], getenv("NETLINK_TEST_SNAPSHOT")) == 0, "next link");
+                usleep(1100000);
+            }
+            interface_test(argv[i + 1]);
+        }
+    } else if (!strcmp(argv[1], "lost_index")) {
+        printf("%u ", if_nametoindex(argv[2]));
+        setenv("NETLINK_TEST_KERNEL_LINKS", "refused", 1);
+        usleep(1100000);
+        printf("%u ", if_nametoindex(argv[2]));
+        require(rename(argv[3], getenv("NETLINK_TEST_SNAPSHOT")) == 0, "next link");
+        usleep(1100000);
+        printf("%u", if_nametoindex(argv[4]));
+    } else if (!strcmp(argv[1], "other_interface")) {
+        char name[IF_NAMESIZE] = "-";
+        unsigned index = if_nametoindex(argv[2]);
+        printf("%u %s\n", index, if_indextoname(index, name) ? name : strerrorname_np(errno));
     } else duplicate_test(argv[1]);
     return 0;
 }
 """
+
+ROUTE_HEADER = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
+ZERO_V6 = "0" * 32
+
+ANDROID_ROUTE_TABLES = {
+    "route": ROUTE_HEADER + "wlan0\t0001A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n",
+    "ipv6_route": f"fe800000000000000000000000000000 40 {ZERO_V6} 00 {ZERO_V6} 00000100 00000001 00000000 00000001    wlan0\n"
+                  f"{ZERO_V6} 00 {ZERO_V6} 00 {ZERO_V6} ffffffff 00000001 00000000 00200200       lo\n",
+}
+
+REJECTED_ROUTE_TABLES = {
+    "route": ANDROID_ROUTE_TABLES["route"] + "lo\t00000000\t00000000\t0201\t0\t0\t0\t00000000\t0\t0\t0\n",
+    "ipv6_route": ANDROID_ROUTE_TABLES["ipv6_route"],
+}
+
+DEFAULT_ROUTE_TABLES = {
+    "route": ANDROID_ROUTE_TABLES["route"] + "wlan0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n",
+    "ipv6_route": ANDROID_ROUTE_TABLES["ipv6_route"]
+                  + f"{ZERO_V6} 00 {ZERO_V6} 00 fe800000000000000000000000000001 00000400 00000001 00000000 00450003    wlan0\n",
+}
 
 SNAPSHOT = """if wlan0 2 1500
 mac 02:11:22:33:44:55
@@ -1107,7 +1480,7 @@ class NetlinkPreloadTest(unittest.TestCase):
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory()
         cls.directory = Path(cls.temp.name)
-        cls.preload = cls.directory / "libblsession.so"
+        cls.preload = cls.directory / "libddsession.so"
         cls.shim = cls.directory / "libshim.so"
         cls.program = cls.directory / "program"
         (cls.directory / "shim.c").write_text(SHIM)
@@ -1129,10 +1502,18 @@ class NetlinkPreloadTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.temp.cleanup()
 
-    def run_program(self, mode, *arguments, snapshot=None):
+    def run_program(self, mode, *arguments, snapshot=None, denied=None, tables=None, kernel_links=None, extra_env=None):
         env = dict(os.environ, LD_PRELOAD=f"{self.preload}:{self.shim}",
                    NETLINK_TEST_SNAPSHOT=str(snapshot or self.snapshot),
-                   BL_SYSV_DIR=str(self.directory / "sysv"))
+                   DD_SYSV_DIR=str(self.directory / "sysv"))
+        if denied:
+            env["NETLINK_TEST_DENIED"] = denied
+        if tables:
+            env["NETLINK_TEST_TABLES"] = str(tables)
+        if kernel_links:
+            env["NETLINK_TEST_KERNEL_LINKS"] = kernel_links
+        if extra_env:
+            env.update(extra_env)
         result = subprocess.run([str(self.program), mode, *arguments], env=env,
                                 capture_output=True, text=True, timeout=5)
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
@@ -1154,6 +1535,9 @@ class NetlinkPreloadTest(unittest.TestCase):
         for active in ("0", "1"):
             with self.subTest(netlink_active=active):
                 self.run_program("hotpath", active)
+
+    def test_ntsync_scm_rights_skips_getsockname_on_non_sockets_and_restores_netlink(self):
+        self.run_program("scm_rights_ntsync", extra_env={"DD_SYNC": "1"})
 
     def test_transferred_sockets_restore_on_receipt_or_netlink_specific_operations(self):
         for mode in ("received", "domain", "bind", "connect", "option"):
@@ -1207,8 +1591,11 @@ class NetlinkPreloadTest(unittest.TestCase):
     def test_cloexec_sockets_release_their_ports_after_exec(self):
         self.run_program("all_cloexec")
 
-    def test_subscription_is_denied_and_receive_timeout_is_applied(self):
+    def test_membership_is_accepted_and_receive_timeout_is_applied(self):
         self.run_program("options")
+
+    def test_change_listeners_subscribe_and_still_query(self):
+        self.run_program("subscribe")
 
     def test_dump_keeps_multipart_completion(self):
         self.run_program("dump")
@@ -1249,6 +1636,85 @@ class NetlinkPreloadTest(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.run_program(mode)
 
+    def test_denied_socket_tables_open_as_empty_tables(self):
+        self.run_program("proc_net", "denied", denied="/proc/net/")
+
+    def test_denied_socket_tables_open_when_fd_reopen_is_denied(self):
+        self.run_program("proc_net", "sealed", denied="/proc/net/:/proc/self/fd/")
+
+    def test_readable_socket_tables_stay_real(self):
+        self.run_program("proc_net")
+
+    def route_tables(self, name, contents):
+        directory = self.directory / name
+        directory.mkdir(exist_ok=True)
+        for table, text in contents.items():
+            (directory / table).write_text(text)
+        return directory
+
+    def test_route_tables_without_a_default_route_answer_from_the_link(self):
+        tables = self.route_tables("android-routes", ANDROID_ROUTE_TABLES)
+        self.assertEqual(["link"] * 4, self.run_program("route_tables", tables=tables))
+
+    def test_a_rejected_default_route_is_not_a_default_route(self):
+        tables = self.route_tables("rejected-routes", REJECTED_ROUTE_TABLES)
+        self.assertEqual(["link"] * 4, self.run_program("route_tables", tables=tables))
+
+    def test_route_tables_with_a_default_route_stay_real(self):
+        tables = self.route_tables("default-routes", DEFAULT_ROUTE_TABLES)
+        self.assertEqual(["real"] * 4, self.run_program("route_tables", tables=tables))
+
+    def test_route_tables_stay_real_when_the_link_has_no_gateway(self):
+        tables = self.route_tables("android-routes", ANDROID_ROUTE_TABLES)
+        self.assertEqual(["real"] * 4, self.run_program("route_tables", tables=tables, snapshot=self.direct))
+
+    def assert_one_index(self, name, index, words):
+        self.assertEqual([name, *[str(index)] * 6, "link", str(index), name,
+                          "route", "1", "0", "254", str(index), "192.168.1.1", "192.168.1.10"], words)
+
+    def interface_files(self):
+        tables = self.directory / "no_inet6"
+        tables.mkdir(exist_ok=True)
+        current = self.directory / "current"
+        current.write_text(SNAPSHOT)
+        return {"snapshot": current, "denied": "/proc/net/if_inet6"}
+
+    def test_every_answer_gives_the_kernels_interface_index(self):
+        files = self.interface_files()
+        self.assert_one_index("wlan0", 44, self.run_program("interface", "-", "wlan0", **files,
+                                                            kernel_links="dummy0=2,wlan0=44"))
+
+    def test_a_refused_index_request_falls_back_to_the_published_one(self):
+        self.assert_one_index("wlan0", 2, self.run_program("interface", "-", "wlan0", **self.interface_files()))
+
+    def test_the_index_follows_the_network_of_a_running_session(self):
+        files = self.interface_files()
+        mobile = self.directory / "mobile"
+        mobile.write_text(SNAPSHOT.replace("wlan0", "rmnet_data1"))
+        words = self.run_program("interface", "-", "wlan0", str(mobile), "rmnet_data1", str(self.offline_link()),
+                                 "eth0", **files, kernel_links="dummy0=2,rmnet_data1=19,wlan0=44")
+        self.assertEqual(51, len(words))
+        self.assert_one_index("wlan0", 44, words[:17])
+        self.assert_one_index("rmnet_data1", 19, words[17:34])
+        self.assert_one_index("eth0", 2, words[34:])
+
+    def test_an_interface_that_is_not_the_link_resolves_both_ways(self):
+        links = "rmnet_data1=19,wlan0=44"
+        self.assertEqual(["19", "rmnet_data1"], self.run_program("other_interface", "rmnet_data1", kernel_links=links))
+        self.assertEqual(["0", "EACCES"], self.run_program("other_interface", "tun0", kernel_links=links))
+
+    def test_an_index_the_link_already_has_is_not_given_to_another_interface(self):
+        self.assertEqual(["0", "EACCES"], self.run_program("other_interface", "dummy0", kernel_links="dummy0=2"))
+
+    def test_the_kernels_index_stays_when_a_later_request_fails(self):
+        self.assertEqual(["44", "44", "2"], self.run_program("lost_index", "wlan0", str(self.offline_link()), "eth0",
+                                                             kernel_links="wlan0=44", **self.interface_files()))
+
+    def offline_link(self):
+        offline = self.directory / "dropped"
+        offline.write_text(SNAPSHOT.replace("wlan0", "eth0"))
+        return offline
+
     def test_loopback_and_own_addresses_are_local_routes(self):
         for destination, source in (("127.0.0.2", "127.0.0.1"), ("::1", "::1"),
                                     ("192.168.1.10", "192.168.1.10"), ("2001:db8::10", "2001:db8::10")):
@@ -1280,7 +1746,7 @@ class NetlinkPreloadTest(unittest.TestCase):
     def test_iproute2_dumps_and_lookups_accept_the_replies(self):
         env = dict(os.environ, LD_PRELOAD=f"{self.preload}:{self.shim}",
                    NETLINK_TEST_SNAPSHOT=str(self.snapshot),
-                   BL_SYSV_DIR=str(self.directory / "sysv"))
+                   DD_SYSV_DIR=str(self.directory / "sysv"))
         queries = ((["link", "show"], "wlan0"),
                    (["link", "show", "wlan0"], "wlan0"),
                    (["-d", "link", "show", "dev", "wlan0"], "wlan0"),

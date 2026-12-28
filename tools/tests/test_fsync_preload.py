@@ -157,6 +157,20 @@ static int used_slots(void) {
   return n;
 }
 
+static volatile int wide_stop, wide_woken;
+
+static void *wide_waiter(void *arg) {
+  int *cell = (int *)arg, v = 0;
+  for (;;) {
+    long r = waitv(&cell, &v, 1, NULL, 0);
+    if (r >= 0) {
+      __atomic_add_fetch(&wide_woken, 1, __ATOMIC_SEQ_CST);
+      return NULL;
+    }
+    if (errno != EINTR || __atomic_load_n(&wide_stop, __ATOMIC_SEQ_CST)) return NULL;
+  }
+}
+
 static void *producer(void *arg) {
   unsigned seed = (unsigned)(uintptr_t)arg;
   for (int i = 0; i < ROUNDS; i++) {
@@ -251,6 +265,45 @@ int main(int argc, char **argv) {
     CHECK(taken == 4 * ROUNDS && given == 4 * ROUNDS, "stress taken %d given %d", taken, given);
     for (int i = 0; i < SEMS; i++) CHECK(sems[i * 4] == 0, "sem %d left %d", i, sems[i * 4]);
   }
+  {
+    enum { WIDE = 72 };
+    pthread_t ws[WIDE];
+    int *cell = &page[80];
+    char reg[96];
+    uint64_t *head;
+    int rfd;
+    __atomic_store_n(cell, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&wide_stop, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&wide_woken, 0, __ATOMIC_SEQ_CST);
+    snprintf(reg, sizeof(reg), "%s-droiddeck", name);
+    rfd = shm_open(reg, O_RDONLY, 0);
+    CHECK(rfd >= 0, "open registry for wide wake");
+    head = mmap(NULL, 4096, PROT_READ, MAP_SHARED, rfd, 0);
+    close(rfd);
+    CHECK(head != MAP_FAILED, "map registry for wide wake");
+    for (int i = 0; i < WIDE; i++) pthread_create(&ws[i], NULL, wide_waiter, cell);
+    double deadline_reg = now() + 5.0;
+    int reg_count = 0;
+    uint64_t w0 = 0, w1 = 0;
+    while (now() < deadline_reg) {
+      w0 = __atomic_load_n(&head[3 + 0], __ATOMIC_SEQ_CST);
+      w1 = __atomic_load_n(&head[3 + 1], __ATOMIC_SEQ_CST);
+      reg_count = __builtin_popcountll(w0) + __builtin_popcountll(w1);
+      for (int i = 2; i < 32; i++) reg_count += __builtin_popcountll(__atomic_load_n(&head[3 + i], __ATOMIC_SEQ_CST));
+      if (w0 && w1 && reg_count >= WIDE) break;
+      usleep(1000);
+    }
+    munmap(head, 4096);
+    CHECK(w0 != 0 && w1 != 0 && reg_count >= WIDE, "wide waiters not across words: w0=%llx w1=%llx count=%d",
+          (unsigned long long)w0, (unsigned long long)w1, reg_count);
+    for (int attempt = 0; attempt < 100 && __atomic_load_n(&wide_woken, __ATOMIC_SEQ_CST) < WIDE; attempt++) {
+      wake(cell);
+      usleep(5000);
+    }
+    __atomic_store_n(&wide_stop, 1, __ATOMIC_SEQ_CST);
+    for (int i = 0; i < WIDE; i++) pthread_join(ws[i], NULL);
+    CHECK(wide_woken == WIDE, "wide waiters woken %d/%d", wide_woken, WIDE);
+  }
   for (int round = 0; round < 3; round++) {
     pid_t kids[40];
     int z = 0;
@@ -331,13 +384,13 @@ class FsyncPreloadTest(unittest.TestCase):
                               capture_output=True, text=True, timeout=120)
 
     def test_emulated_waits_wake_time_out_and_survive_dead_waiters(self):
-        result = self.run_program(BL_FSYNC="1")
+        result = self.run_program(DD_FSYNC="1")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("fsync emulation ok", result.stdout)
         self.assertIn("droiddeck-fsync: up and running.", result.stderr)
 
     def test_off_without_the_switch(self):
-        result = self.run_program(BL_FSYNC="0")
+        result = self.run_program(DD_FSYNC="0")
         self.assertNotIn("droiddeck-fsync", result.stderr)
         self.assertNotIn("fsync emulation ok", result.stdout)
 

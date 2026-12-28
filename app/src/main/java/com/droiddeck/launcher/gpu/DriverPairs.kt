@@ -18,6 +18,7 @@ object DriverPairs {
     /** RADV-Xclipse rebased on JimVulkan's upstream: a manual choice, never Auto. */
     const val NAD_RADV_XCLIPSE_UPSTREAM = "nad:radv-xclipse-upstream"
     private val XCLIPSE_MODEL = Regex("""(?i)xclipse\s*(\d{3})\b""")
+    private val SUPPORTED_XCLIPSE_MODELS = setOf("530", "920", "940")
     const val NAD_MALI_JM = "nad:panvk-mali-jm"
     const val NAD_MALI_G710 = "nad:panvk-mali-g710"
     const val NAD_MALI_G615 = "nad:panvk-mali-g615"
@@ -36,6 +37,11 @@ object DriverPairs {
     /** True for a non-Adreno pair's key, or a bundle installed from one ("PanVK-Mali-G720"). */
     fun isNonAdreno(keyOrBundleId: String?): Boolean = keyOrBundleId != null &&
         (keyOrBundleId.startsWith("$NON_ADRENO:") || Regex("""^(?i)(RADV-Xclipse|PanVK-[A-Za-z0-9]+)(-[A-Za-z0-9]+)*$""").matches(keyOrBundleId))
+
+    fun isXclipseRadv(keyOrBundleId: String?): Boolean = keyOrBundleId != null &&
+        (keyOrBundleId == NAD_RADV_XCLIPSE || keyOrBundleId == NAD_RADV_XCLIPSE_UPSTREAM ||
+            keyOrBundleId.startsWith("$NAD_RADV_XCLIPSE-") || keyOrBundleId.startsWith("$NAD_RADV_XCLIPSE_UPSTREAM-") ||
+            Regex("""^(?i)RADV[-_]Xclipse(?:[-_A-Za-z0-9.]+)*$""").matches(keyOrBundleId))
 
     fun nonAdrenoName(key: String): String = describeNonAdreno(key).first
 
@@ -69,7 +75,8 @@ object DriverPairs {
         fun suits(gpu: GpuInfo) = when {
             // The system-driver family covers PowerVR and Xclipse; RADV is only for the Xclipse.
             key == NAD_RADV_XCLIPSE || key == NAD_RADV_XCLIPSE_UPSTREAM ->
-                gpu.family == Family.POWERVR && gpu.name.contains("Xclipse", ignoreCase = true)
+                gpu.family == Family.POWERVR && gpu.name.contains("Xclipse", ignoreCase = true) &&
+                    (key == NAD_RADV_XCLIPSE_UPSTREAM || !xclipseNeedsUpstream(gpu.name))
             // One binary for Mali v9-v13, not the older G52/G76 in the Job Manager family.
             key == NAD_MALI_KBASE -> gpu.family.mali && GpuInfo.maliKbaseCovered(gpu.name)
             key in DEVICE_BUILDS -> gpu.family.mali && GpuInfo.maliNumber(gpu.name) == DEVICE_BUILDS[key]
@@ -112,32 +119,25 @@ object DriverPairs {
             }
     }
 
-    /** 950 and 960 panic on the older build; a name without a model number is treated the same way. */
-    private fun xclipseNeedsUpstream(name: String): Boolean =
-        XCLIPSE_MODEL.find(name)?.groupValues?.get(1).let { it == null || it == "950" || it == "960" }
+    internal fun xclipseNeedsUpstream(name: String): Boolean =
+        XCLIPSE_MODEL.find(name)?.groupValues?.get(1) !in SUPPORTED_XCLIPSE_MODELS
 
-    fun recommendedKey(
-        gpu: GpuInfo, pairs: List<DriverPair>,
-        rules: List<AutoPicks.Rule> = AutoPicks.BUILT_IN, bad: Set<String> = emptySet(),
-        sdk: Int = android.os.Build.VERSION.SDK_INT, blob: Int? = null,
-    ): String? {
+    fun autoEligible(gpu: GpuInfo, sdk: Int = android.os.Build.VERSION.SDK_INT): Boolean =
+        recommendedKey(gpu, emptyList(), sdk = sdk) != null ||
+            (gpu.family == Family.POWERVR && gpu.name.contains("Xclipse", ignoreCase = true))
+
+    fun recommendedKey(gpu: GpuInfo, pairs: List<DriverPair>, sdk: Int = android.os.Build.VERSION.SDK_INT): String? =
         when (gpu.family) {
-            Family.POWERVR -> return when {
+            Family.POWERVR -> when {
                 !gpu.name.contains("Xclipse", ignoreCase = true) -> null
                 xclipseNeedsUpstream(gpu.name) && pairs.any { it.key == NAD_RADV_XCLIPSE_UPSTREAM } -> NAD_RADV_XCLIPSE_UPSTREAM
+                xclipseNeedsUpstream(gpu.name) -> null
                 else -> NAD_RADV_XCLIPSE
             }
-            Family.MALI_OTHER, Family.NOT_ADRENO -> return null
-            Family.MALI_JM, Family.MALI_G610_G710, Family.MALI_G615, Family.MALI_G720, Family.MALI_LATEST ->
-                return maliKey(gpu, pairs, sdk)
-            else -> Unit
+            Family.MALI_OTHER, Family.NOT_ADRENO -> null
+            Family.MALI_JM, Family.MALI_G610_G710, Family.MALI_G615, Family.MALI_G720, Family.MALI_LATEST -> maliKey(gpu, pairs, sdk)
+            Family.A8XX, Family.A7XX_LOW, Family.A7XX, Family.A6XX, Family.ADRENO_UNKNOWN -> newestDdTurnip(pairs) ?: DD_TURNIP
         }
-        val keys = AutoPicks.preferences(gpu, rules, sdk, blob)
-            .ifEmpty { AutoPicks.preferences(gpu, AutoPicks.BUILT_IN, sdk, blob) }
-            .mapNotNull { if (it == AutoPicks.NEWEST_DD_TURNIP) newestDdTurnip(pairs) else it }
-        return keys.firstOrNull { key -> pairs.any { it.key == key && it.complete && AutoDriverTrial.release(it) !in bad } }
-            ?: keys.firstOrNull()
-    }
 
     private fun maliKey(gpu: GpuInfo, pairs: List<DriverPair>, sdk: Int): String? {
         val family = when (gpu.family) {

@@ -11,6 +11,7 @@ import android.util.Log
 import androidx.annotation.VisibleForTesting
 import com.droiddeck.launcher.session.SessionState
 import com.droiddeck.launcher.session.WinComponents
+import com.droiddeck.launcher.stores.Store
 import com.droiddeck.launcher.stores.StoreGameSidecar
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONArray
@@ -25,10 +26,12 @@ object AutoComponents {
         when {
             game.source == com.droiddeck.launcher.stores.Store.BATTLENET.id -> game.profileKey
             game.library == Library.ADDED -> Integer.toUnsignedString(game.appId)
+            game.library == Library.STEAM_SHORTCUT -> game.profileKey.takeIf { game.shortcutDirect }
             else -> game.appId.takeIf { it > 0 }?.toString()
         }
 
-    fun autoPicks(findings: List<WinCompSources.Finding>, catalog: Map<String, WinComponents.Component>): Map<String, WinComponents.AutoReason> {
+    fun autoPicks(findings: List<WinCompSources.Finding>, catalog: Map<String, WinComponents.Component>,
+        user: Map<String, Boolean> = emptyMap()): Map<String, WinComponents.AutoReason> {
         val out = LinkedHashMap<String, WinComponents.AutoReason>()
         for (f in findings) {
             if (!f.auto || f.component == null) continue
@@ -36,6 +39,13 @@ object AutoComponents {
             val c = catalog[id] ?: continue
             if (WinComponents.support(c, catalog) != WinComponents.Support.READY) continue
             if (id !in out) out[id] = WinComponents.AutoReason(f.origin.name, listOf(f.original) + f.args)
+        }
+        if (user["d3dx9"] != false && (user["d3dx9"] == true || "d3dx9" in out)) {
+            val reason = out["d3dx9"] ?: WinComponents.AutoReason(WinCompSources.Origin.FOLDER.name, listOf("d3dx9"))
+            for (id in listOf("d3dcompiler_42", "d3dcompiler_43")) {
+                val c = catalog[id] ?: continue
+                if (WinComponents.support(c, catalog) == WinComponents.Support.READY) out.putIfAbsent(id, reason)
+            }
         }
         return out
     }
@@ -47,6 +57,7 @@ object AutoComponents {
         { c, comp, all, progress -> WinComponents.install(c, comp, all, progress) }
     @VisibleForTesting internal var sessionRunning: () -> Boolean = { SessionState.running }
     @VisibleForTesting internal var unfavourable: (Context) -> Boolean = { c -> constrained(c) }
+    @VisibleForTesting internal var firstRunHeldBack: (Context) -> Boolean = { c -> powerSaveOrMetered(c) }
     @VisibleForTesting internal var online: (Context) -> Boolean = { c -> isOnline(c) }
     @VisibleForTesting @Volatile internal var runNow = false
 
@@ -131,7 +142,7 @@ object AutoComponents {
 
     internal fun mustWait(context: Context, job: Job): Boolean =
         if (job.inSession && sessionRunning()) gameRunning() || (job.online && !online(context))
-        else sessionRunning() || (job.online && !online(context)) || (!job.asked && unfavourable(context))
+        else sessionRunning() || com.droiddeck.launcher.session.SessionSnapshots.any(context) || (job.online && !online(context)) || (!job.asked && unfavourable(context))
 
     @VisibleForTesting internal var gameRunning: () -> Boolean = { gameProcessRunning() }
 
@@ -227,28 +238,26 @@ object AutoComponents {
         val findings = findings(context, game)
         val refreshed = if (knownCatalog == null && asked && online(context)) catalogOf(context, true) else null
         val catalog = knownCatalog ?: (refreshed ?: catalogOf(context, false) ?: catalogOf(context, true))?.associateBy { it.name } ?: return
-        val wanted = autoPicks(findings, catalog)
         val user = WinComponents.selection(context, key).user
-        val before = WinComponents.selection(context, key).auto
+        val wanted = autoPicks(findings, catalog, user)
         val installed = installedOf(context)
-        val kept = LinkedHashMap<String, WinComponents.AutoReason>()
-        val missing = ArrayList<String>()
-        for ((id, reason) in wanted) {
-            if (user[id] == false) { kept[id] = reason; continue }
-            if (id in installed) { kept[id] = reason; continue }
-            if (id in before) kept[id] = reason
-            waitFor(game, id)
-            missing.add(id)
-        }
-        if (before.keys != kept.keys) {
-            WinComponents.setAuto(context, key, kept)
-            Log.i(TAG, "${game.name}: on by itself ${kept.keys.joinToString().ifEmpty { "(none)" }}")
-        }
+        saveAuto(context, game, key, wanted, user, installed)
+        val missing = wanted.keys.filter { user[it] != false && it !in installed }
+        missing.forEach { waitFor(game, it) }
         Pending.update(context, key, catalog.mapValues { it.value.revision }) { ids ->
             ids.filter { id -> user[id] != false && (id !in installed && id !in wanted || (Pending.revision(context, id) ?: 0) > (catalog[id]?.revision ?: 0)) } + missing
         }
         missing.forEach { id -> queueDownload(context, id, asked, inSession, catalog[id]?.revision) }
         changes.value = changes.value + 1
+    }
+
+    private fun saveAuto(context: Context, game: Library.SteamGame, key: String, wanted: Map<String, WinComponents.AutoReason>,
+        user: Map<String, Boolean>, installed: Collection<String>) {
+        val before = WinComponents.selection(context, key).auto
+        val kept = LinkedHashMap(wanted.filterKeys { user[it] == false || it in installed || it in before })
+        if (before.keys == kept.keys) return WinComponents.publish(context)
+        WinComponents.setAuto(context, key, kept)
+        Log.i(TAG, "${game.name}: on by itself ${kept.keys.joinToString().ifEmpty { "(none)" }}")
     }
 
     private fun download(context: Context, id: String, asked: Boolean, inSession: Boolean = false, requestedRevision: Int? = null) {
@@ -372,7 +381,7 @@ object AutoComponents {
 
 
     private const val FINDINGS = "wincomp-findings.json"
-    private const val DETECTORS = "d3"
+    private const val DETECTORS = "d8"
 
     internal fun signature(context: Context, game: Library.SteamGame): String {
         val folder = game.gameFiles
@@ -382,6 +391,7 @@ object AutoComponents {
             folder?.let { SteamRedists.manifest(it, game.appId)?.lastModified() },
             folder?.let { StoreGameSidecar.file(it).lastModified() },
             folder?.let { File(it, "fuel.json").lastModified() },
+            folder?.takeIf { Store.byId(game.source) == Store.XBOX }?.let(WinCompSources::xboxConfig)?.let { "${it.name}/${it.lastModified()}/${it.length()}" },
             folder?.listFiles { f -> f.name.lowercase().let { it.startsWith("installscript") && it.endsWith(".vdf") } }
                 ?.maxOfOrNull { it.lastModified() },
             SteamAppInfo.appinfoFile(context).lastModified(),
@@ -394,10 +404,9 @@ object AutoComponents {
     internal fun findings(context: Context, game: Library.SteamGame): List<WinCompSources.Finding> {
         val key = appKey(game) ?: return emptyList()
         val sig = signature(context, game)
-        val all = readFindings(context)
-        all.optJSONObject(key)?.takeIf { it.optString("sig") == sig }?.let { return decode(it.optJSONArray("findings")) }
+        readFindings(context).optJSONObject(key)?.takeIf { it.optString("sig") == sig }?.let { return decode(it.optJSONArray("findings")) }
         val fresh = WinCompSources.forGame(context, game)
-        writeFindings(context, all.put(key, JSONObject().put("sig", sig).put("findings", encode(fresh))))
+        keepFindings(context, key, JSONObject().put("sig", sig).put("findings", encode(fresh)))
         return fresh
     }
 
@@ -409,7 +418,8 @@ object AutoComponents {
         runCatching { JSONObject(AtomicFile(File(context.filesDir, FINDINGS)).readFully().toString(Charsets.UTF_8)) }.getOrDefault(JSONObject())
 
     @Synchronized
-    private fun writeFindings(context: Context, json: JSONObject) {
+    internal fun keepFindings(context: Context, key: String, entry: JSONObject) {
+        val json = readFindings(context).put(key, entry)
         val atomic = AtomicFile(File(context.filesDir, FINDINGS))
         val out = atomic.startWrite()
         try { out.write(json.toString().toByteArray()); atomic.finishWrite(out) } catch (e: Exception) { atomic.failWrite(out) }
@@ -431,7 +441,8 @@ object AutoComponents {
 
 
     internal fun prepareLaunch(context: Context, game: Library.SteamGame): Boolean {
-        val key = appKey(game) ?: return false
+        // A Linux shortcut has no Windows components to prepare.
+        val key = appKey(game) ?: return game.library == Library.STEAM_SHORTCUT
         val findings = findings(context, game)
         val cached = catalogOf(context, false)
         val current = if (online(context)) catalogOf(context, true) else null
@@ -451,11 +462,11 @@ object AutoComponents {
             }
             return pendingSaved && pending.isEmpty()
         }
-        val wanted = autoPicks(findings, catalog)
-        val selection = WinComponents.selection(context, key)
-        val user = selection.user
+        val user = WinComponents.selection(context, key).user
+        val wanted = autoPicks(findings, catalog, user)
         val installed = installedOf(context)
-        val roots = selection.effective + wanted.keys.filter { user[it] != false }
+        saveAuto(context, game, key, wanted, user, installed)
+        val roots = WinComponents.selection(context, key).effective + wanted.keys.filter { user[it] != false }
         val required = withParts(roots.filter { WinComponents.validId(it) }, catalog)
         val missing = required.filter { user[it] != false && it !in installed }
         val pendingSaved = Pending.update(context, key, catalog.mapValues { it.value.revision }) { ids ->
@@ -523,7 +534,8 @@ object AutoComponents {
     }
 
     private fun steamAppOf(context: Context, game: Library.SteamGame): Int? =
-        if (game.library != Library.ADDED) game.appId.takeIf { it > 0 }
+        if (game.library == Library.STEAM_SHORTCUT) null
+        else if (game.library != Library.ADDED) game.appId.takeIf { it > 0 }
         else game.gameFiles?.let { SteamMatch.get(context, it.path) }?.appId
 
     fun isOnline(context: Context): Boolean {
@@ -533,10 +545,23 @@ object AutoComponents {
             caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 
-    fun constrained(context: Context): Boolean {
-        val power = context.getSystemService(PowerManager::class.java)
-        if (power?.isPowerSaveMode == true) return true
-        if (Build.VERSION.SDK_INT >= 29 && (power?.currentThermalStatus ?: 0) >= PowerManager.THERMAL_STATUS_MODERATE) return true
-        return context.getSystemService(ConnectivityManager::class.java)?.isActiveNetworkMetered == true
-    }
+    fun powerSaveOrMetered(context: Context): Boolean =
+        context.getSystemService(PowerManager::class.java)?.isPowerSaveMode == true || metered(context)
+
+    fun constrained(context: Context): Boolean =
+        deviceBusy(context) || metered(context)
+
+    fun metered(context: Context): Boolean =
+        context.getSystemService(ConnectivityManager::class.java)?.isActiveNetworkMetered == true
+
+    fun constraints(context: Context): String =
+        "battery saver ${context.getSystemService(PowerManager::class.java)?.isPowerSaveMode == true}, " +
+            "thermal status ${thermalStatus(context)}, metered ${metered(context)}"
+
+    private fun thermalStatus(context: Context): Int =
+        if (Build.VERSION.SDK_INT >= 29) context.getSystemService(PowerManager::class.java)?.currentThermalStatus ?: 0 else 0
+
+    fun deviceBusy(context: Context): Boolean =
+        context.getSystemService(PowerManager::class.java)?.isPowerSaveMode == true ||
+            thermalStatus(context) >= PowerManager.THERMAL_STATUS_MODERATE
 }

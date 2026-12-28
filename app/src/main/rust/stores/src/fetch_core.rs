@@ -55,6 +55,9 @@ pub struct FetchOptions {
     pub process_workers: usize,
     pub label: String,
     pub stream: bool,
+    /// The most a buffered body of an item that asks for no range may hold, whatever length the server
+    /// declares or leaves out; refused while it is read. None leaves such bodies bounded only by a declared length.
+    pub body_limit: Option<fn(&FetchItem) -> Option<u64>>,
 }
 
 impl Default for FetchOptions {
@@ -68,6 +71,7 @@ impl Default for FetchOptions {
             process_workers: 2,
             label: String::new(),
             stream: false,
+            body_limit: None,
         }
     }
 }
@@ -91,6 +95,30 @@ pub trait FetchSink: Send + Sync {
         Err(SinkError::Fatal("streaming not supported by this sink".to_string()))
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostState {
+    Ready,
+    /// Needs [`HostAccess::renew`] before the next request.
+    Renew,
+    Dropped,
+}
+
+/// Access to hosts that may answer HTTP 403. With it, a 403 is the host's answer and costs the item no
+/// attempt. Hosts are named by their index in the run's host list.
+pub trait HostAccess: Sync {
+    fn state(&self, host: usize) -> HostState;
+    /// The grant requests to `host` are sent under now, and the query to add to their URLs.
+    fn grant(&self, host: usize) -> (u64, String);
+    fn accepted(&self, host: usize, grant: u64);
+    fn refused(&self, host: usize, grant: u64);
+    /// Blocks until `host` is Ready or Dropped, or `stop` says the run is over.
+    fn renew(&self, host: usize, stop: &dyn Fn() -> bool);
+}
+
+/// The error of a run whose hosts are all [`HostState::Dropped`].
+pub const HOSTS_REFUSED: &str = "every host refused the download";
+const MAX_RENEWALS: usize = 4;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FetchOutcome {
@@ -129,6 +157,21 @@ pub fn run_fetch_gated(
     log: &(dyn Fn(&str) + Sync),
     gate: &(dyn Fn(usize) -> bool + Sync),
 ) -> FetchOutcome {
+    run_fetch_with_access(items, hosts, opts, sink, cancel, progress, log, gate, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_fetch_with_access(
+    items: Vec<FetchItem>,
+    hosts: &[String],
+    opts: &FetchOptions,
+    sink: &dyn FetchSink,
+    cancel: &AtomicBool,
+    progress: &(dyn Fn(u64, u64) + Sync),
+    log: &(dyn Fn(&str) + Sync),
+    gate: &(dyn Fn(usize) -> bool + Sync),
+    access: Option<&dyn HostAccess>,
+) -> FetchOutcome {
     let started = Instant::now();
     let label = opts.label.as_str();
     let stream = opts.stream;
@@ -160,6 +203,7 @@ mode={}",
     let in_flight = AtomicU64::new(0);
     let error_slot: Mutex<Option<String>> = Mutex::new(None);
     let reporter_done = AtomicBool::new(false);
+    let driver_done = AtomicBool::new(false);
     let meter = BandwidthMeter::new(&hosts);
     let abandon: Vec<AtomicU32> = if stream {
         items.iter().map(|_| AtomicU32::new(NO_ATTEMPT)).collect()
@@ -362,6 +406,32 @@ mode={}",
         }
         drop(fb_tx);
 
+        let (renew_tx, renew_rx) = std_mpsc::channel::<usize>();
+        let (renewed_tx, renewed_rx) = std_mpsc::channel::<usize>();
+        let renew_rx = Arc::new(Mutex::new(renew_rx));
+        let driver_done = &driver_done;
+        if let Some(access) = access {
+            for _ in 0..hosts.len().min(MAX_RENEWALS) {
+                let rx = Arc::clone(&renew_rx);
+                let tx = renewed_tx.clone();
+                scope.spawn(move || {
+                    crate::priority::background();
+                    loop {
+                        let next = rx.lock().expect("renew rx poisoned").recv();
+                        let Ok(host) = next else {
+                            return;
+                        };
+                        access.renew(host, &|| {
+                            cancel.load(Ordering::Relaxed) || driver_done.load(Ordering::Relaxed)
+                        });
+                        if tx.send(host).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        }
+
         match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .on_thread_start(crate::priority::background)
@@ -387,13 +457,18 @@ mode={}",
                     win_min,
                     win_max,
                     per_host_cap,
+                    access,
+                    renew_tx,
+                    renewed_rx,
                 }));
             }
             Err(err) => {
                 record_first_error(error_slot, format!("{label}: tokio runtime: {err}"));
                 drop(txs);
+                drop(renew_tx);
             }
         }
+        driver_done.store(true, Ordering::Relaxed);
 
         for handle in proc_handles {
             let _ = handle.join();
@@ -577,7 +652,8 @@ fn build_http(opts: &FetchOptions, pool_max_idle_per_host: usize) -> Result<Http
         .user_agent(USER_AGENT)
         .connect_timeout(connect_timeout())
         .pool_max_idle_per_host(pool_max_idle_per_host.max(1))
-        .pool_idle_timeout(Duration::from_secs(90));
+        .pool_idle_timeout(Duration::from_secs(90))
+        .referer(false);
     if !opts.ca_bundle_path.is_empty() {
         let pem = fs::read(&opts.ca_bundle_path).map_err(|err| format!("read CA bundle: {err}"))?;
         let certs = reqwest::Certificate::from_pem_bundle(&pem)
@@ -628,9 +704,11 @@ async fn send_checked(
     let response = match request.send().await {
         Ok(response) => response,
         Err(err) => {
+            let kind = classify_reqwest_error(&err);
+            // The URL's query can be an access token, and this text is logged.
             return Err(AsyncFetchError {
-                message: format!("http get: {err}"),
-                kind: classify_reqwest_error(&err),
+                message: format!("http get: {}", err.without_url()),
+                kind,
             });
         }
     };
@@ -648,6 +726,7 @@ async fn fetch_once(
     http: &Http,
     url: &str,
     range: Option<(u64, u64)>,
+    max_body: Option<u64>,
     timeout: Duration,
     host_rx: &AtomicU64,
     started: Instant,
@@ -657,23 +736,49 @@ async fn fetch_once(
         let mut response = send_checked(http, url, range, None).await?;
         *ttfb = Some(started.elapsed());
         let content_length = response.content_length();
-        let mut body = Vec::with_capacity(content_length.unwrap_or(0).min(64 << 20) as usize);
+        // What the request is owed: the range asked for, else the length the server declared, never past
+        // the item's own limit. A body past it is refused while it is read, not after it has all been buffered.
+        let limit = match range.and_then(range_len) {
+            Some(n) => Some(n),
+            None => match (content_length, max_body) {
+                (Some(n), Some(m)) => Some(n.min(m)),
+                (n, m) => n.or(m),
+            },
+        };
+        let mut body = Vec::with_capacity(content_length.unwrap_or(0).min(limit.unwrap_or(u64::MAX)).min(64 << 20) as usize);
         loop {
             match response.chunk().await {
                 Ok(Some(piece)) => {
                     host_rx.fetch_add(piece.len() as u64, Ordering::Relaxed);
+                    if limit.is_some_and(|n| body.len() as u64 + piece.len() as u64 > n) {
+                        return Err(AsyncFetchError {
+                            message: format!("body longer than the {} bytes expected", limit.unwrap_or(0)),
+                            kind: FetchFailKind::ServerFault,
+                        });
+                    }
+                    let needed = body.len() + piece.len();
+                    if let Some(cap) = limit.filter(|_| needed > body.capacity()) {
+                        // Grow by doubling, but never past what the request may hold: the memory the
+                        // buffer owns is then what the in-flight budget reserved for it.
+                        let target = needed.max(body.capacity().saturating_mul(2)).min(cap as usize).max(needed);
+                        body.reserve_exact(target - body.len());
+                    }
                     body.extend_from_slice(&piece);
                 }
                 Ok(None) => break,
                 Err(err) => {
+                    let kind = classify_reqwest_error(&err);
                     return Err(AsyncFetchError {
-                        message: format!("http body: {err}"),
-                        kind: classify_reqwest_error(&err),
+                        message: format!("http body: {}", err.without_url()),
+                        kind,
                     });
                 }
             }
         }
         validate_body_len(body.len() as u64, content_length, range)?;
+        // The budget is charged the body's length from here until its sink finishes: capacity the growth
+        // left over is returned now so the memory held is the memory charged.
+        body.shrink_to_fit();
         Ok(body)
     };
     match tokio::time::timeout(timeout, whole).await {
@@ -736,9 +841,10 @@ async fn fetch_stream(
             Ok(Ok(Some(piece))) => piece,
             Ok(Ok(None)) => break,
             Ok(Err(err)) => {
+                let kind = classify_reqwest_error(&err);
                 return Err(AsyncFetchError {
-                    message: format!("http body: {err}"),
-                    kind: classify_reqwest_error(&err),
+                    message: format!("http body: {}", err.without_url()),
+                    kind,
                 });
             }
             Err(_) => {
@@ -832,6 +938,7 @@ struct FetchDone {
     elapsed: Duration,
     ttfb: Option<Duration>,
     req_id: u64,
+    grant: u64,
     stalled: bool,
     res: Result<Fetched, AsyncFetchError>,
 }
@@ -855,6 +962,9 @@ struct DriverCtx<'a> {
     win_min: usize,
     win_max: usize,
     per_host_cap: usize,
+    access: Option<&'a dyn HostAccess>,
+    renew_tx: std_mpsc::Sender<usize>,
+    renewed_rx: std_mpsc::Receiver<usize>,
 }
 
 async fn run_driver(ctx: DriverCtx<'_>) {
@@ -877,9 +987,13 @@ async fn run_driver(ctx: DriverCtx<'_>) {
         win_min,
         win_max,
         per_host_cap,
+        access,
+        renew_tx,
+        renewed_rx,
     } = ctx;
     let timeout = opts.timeout;
     let stream = opts.stream;
+    let body_limit = opts.body_limit;
 
     let http = match build_http(opts, per_host_cap) {
         Ok(http) => http,
@@ -905,6 +1019,7 @@ async fn run_driver(ctx: DriverCtx<'_>) {
     let mut aborts: HashMap<u64, (usize, Arc<Notify>)> = HashMap::new();
     let mut next_req_id: u64 = 0;
     let mut last_stall_check = Instant::now();
+    let mut renewing: Vec<bool> = vec![false; hosts.len()];
     let mut inflight: FuturesUnordered<_> = FuturesUnordered::new();
 
     'outer: loop {
@@ -942,6 +1057,26 @@ async fn run_driver(ctx: DriverCtx<'_>) {
                         break 'outer;
                     }
                 }
+            }
+        }
+
+        if let Some(access) = access {
+            while let Ok(host) = renewed_rx.try_recv() {
+                renewing[host] = false;
+            }
+            let mut dropped = 0usize;
+            for host in 0..hosts.len() {
+                let state = access.state(host);
+                if state == HostState::Renew && !renewing[host] {
+                    renewing[host] = renew_tx.send(host).is_ok();
+                }
+                dropped += usize::from(state == HostState::Dropped);
+                sched.closed[host] = state != HostState::Ready || renewing[host];
+            }
+            let waiting = next_item < items.len() || !retry.is_empty();
+            if dropped == hosts.len() && waiting && inflight.is_empty() && outstanding == 0 {
+                record_first_error(error_slot, HOSTS_REFUSED.to_string());
+                break;
             }
         }
 
@@ -1034,8 +1169,10 @@ async fn run_driver(ctx: DriverCtx<'_>) {
                 record_first_error(error_slot, format!("{label}: item {} has no url", item.id));
                 break 'outer;
             };
-            let url = url.to_string();
+            let (grant, query) = access.map_or((0, String::new()), |a| a.grant(server_idx));
+            let url = format!("{url}{query}");
             let range = item.range;
+            let max_body = body_limit.and_then(|limit| limit(item));
 
             if use_retry {
                 retry.pop_front();
@@ -1080,7 +1217,7 @@ async fn run_driver(ctx: DriverCtx<'_>) {
                             .await
                             .map(Fetched::Streamed)
                         } else {
-                            fetch_once(http, &url, range, timeout, rx_counter, started, &mut ttfb)
+                            fetch_once(http, &url, range, max_body, timeout, rx_counter, started, &mut ttfb)
                                 .await
                                 .map(Fetched::Body)
                         }
@@ -1105,6 +1242,7 @@ async fn run_driver(ctx: DriverCtx<'_>) {
                     elapsed: started.elapsed(),
                     ttfb,
                     req_id,
+                    grant,
                     stalled,
                     res,
                 }
@@ -1143,6 +1281,9 @@ async fn run_driver(ctx: DriverCtx<'_>) {
         }
         if done.res.is_ok() {
             stall_count[done.server_idx] = 0;
+            if let Some(access) = access {
+                access.accepted(done.server_idx, done.grant);
+            }
         }
         match done.res {
             Ok(Fetched::Body(body)) => {
@@ -1184,6 +1325,17 @@ async fn run_driver(ctx: DriverCtx<'_>) {
                 {
                     break;
                 }
+            }
+            Err(err) if access.is_some() && rejected_status(&err.message) == Some(403) => {
+                in_flight.fetch_sub(done.reserve, Ordering::Relaxed);
+                if let Some(access) = access {
+                    access.refused(done.server_idx, done.grant);
+                }
+                retry.push_front(PendingItem {
+                    idx: done.idx,
+                    attempts: done.attempts - 1,
+                    not_before: now,
+                });
             }
             Err(err) => {
                 in_flight.fetch_sub(done.reserve, Ordering::Relaxed);
@@ -1341,6 +1493,8 @@ struct FetchScheduler {
     server_host: Vec<usize>,
     host_sems: Vec<Arc<Semaphore>>,
     dispatch_counter: u64,
+    /// Hosts [`HostAccess`] keeps requests from.
+    closed: Vec<bool>,
 }
 
 impl FetchScheduler {
@@ -1366,6 +1520,7 @@ impl FetchScheduler {
             server_host,
             host_sems,
             dispatch_counter: 0,
+            closed: vec![false; hosts.len()],
         }
     }
 
@@ -1374,7 +1529,8 @@ impl FetchScheduler {
     }
 
     fn eligible(&self, server_idx: usize, now: Instant) -> bool {
-        self.host_sem(server_idx).available_permits() > 0
+        !self.closed[server_idx]
+            && self.host_sem(server_idx).available_permits() > 0
             && self.health[server_idx]
                 .cooldown_until
                 .map_or(true, |t| t <= now)
@@ -1387,7 +1543,9 @@ impl FetchScheduler {
         if eligible.is_empty() {
             return None;
         }
-        if let Some(&cold) = eligible.iter().find(|&&i| self.health[i].samples == 0) {
+        // A host that has only failed so far is no longer cold: preferring it would send an item there on every attempt.
+        let cold = |h: &ServerHealth| h.samples == 0 && h.consecutive_errors == 0;
+        if let Some(&cold) = eligible.iter().find(|&&i| cold(&self.health[i])) {
             return Some(cold);
         }
         self.dispatch_counter = self.dispatch_counter.wrapping_add(1);
@@ -2270,6 +2428,7 @@ mod tests {
             process_workers: 2,
             label: label.to_string(),
             stream: false,
+            body_limit: None,
         }
     }
 
@@ -2428,6 +2587,25 @@ mod tests {
     }
 
     #[test]
+    fn a_body_past_the_items_limit_is_refused_while_it_is_read() {
+        let mut bodies = HashMap::new();
+        bodies.insert("/big".to_string(), vec![3u8; 50_000]);
+        bodies.insert("/ok".to_string(), vec![4u8; 900]);
+        let stub = start_stub(bodies, &[]);
+        let hosts = vec!["127.0.0.1".to_string()];
+        let sink = CollectSink { got: Mutex::new(HashMap::new()), retry_once_id: None, retried: AtomicUsize::new(0) };
+        let mut options = opts("test limit=stub");
+        options.body_limit = Some(|_| Some(1000));
+        let cancel = AtomicBool::new(false);
+        let ok = run_fetch(vec![item(1, &[format!("{}/ok", stub.base).as_str()], None)], &hosts, &options, &sink, &cancel, &|_: u64, _: u64| {}, &|_: &str| {});
+        assert!(ok.ok(), "{ok:?}");
+        let sink = CollectSink { got: Mutex::new(HashMap::new()), retry_once_id: None, retried: AtomicUsize::new(0) };
+        let big = run_fetch(vec![item(2, &[format!("{}/big", stub.base).as_str()], None)], &hosts, &options, &sink, &cancel, &|_: u64, _: u64| {}, &|_: &str| {});
+        assert!(!big.ok(), "{big:?}");
+        assert!(sink.got.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn end_to_end_gives_up_after_max_attempts() {
         let stub = start_stub(HashMap::new(), &[]);
         let hosts = vec!["127.0.0.1".to_string()];
@@ -2452,6 +2630,58 @@ mod tests {
         let err = outcome.error.unwrap();
         assert!(err.starts_with("t: item 9 failed after 5 attempts: "), "{err}");
         assert_eq!(stub.hits.lock().unwrap()["/missing"], 5);
+    }
+
+    #[test]
+    fn a_host_that_always_fails_does_not_use_up_an_items_attempts() {
+        let bad = start_stub(HashMap::new(), &[]);
+        let bodies: HashMap<String, Vec<u8>> = (0..20).map(|i| (format!("/{i}"), vec![i as u8; 10])).collect();
+        let good = start_stub(bodies, &[]);
+        let hosts = vec![bad.base.clone(), good.base.clone()];
+        let items = (0..20u64)
+            .map(|i| item(i, &[&format!("{}/{i}", bad.base), &format!("{}/{i}", good.base)], None))
+            .collect();
+        let sink = CollectSink {
+            got: Mutex::new(HashMap::new()),
+            retry_once_id: None,
+            retried: AtomicUsize::new(0),
+        };
+        let mut options = opts("t");
+        options.max_workers = 1;
+        let outcome = run_fetch(
+            items,
+            &hosts,
+            &options,
+            &sink,
+            &AtomicBool::new(false),
+            &|_: u64, _: u64| {},
+            &|_: &str| {},
+        );
+        assert!(outcome.ok(), "{outcome:?}");
+        assert_eq!(outcome.items_ok, 20);
+    }
+
+    #[test]
+    fn a_failed_request_does_not_name_its_url() {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/chunk?t=secret");
+        let sink = CollectSink {
+            got: Mutex::new(HashMap::new()),
+            retry_once_id: None,
+            retried: AtomicUsize::new(0),
+        };
+        let lines: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let outcome = run_fetch(
+            vec![item(1, &[&url], None)],
+            &["h".to_string()],
+            &opts("t"),
+            &sink,
+            &AtomicBool::new(false),
+            &|_: u64, _: u64| {},
+            &|line: &str| lines.lock().unwrap().push(line.to_string()),
+        );
+        assert!(outcome.error.is_some_and(|e| e.contains("http get: ") && !e.contains("secret")));
+        assert!(lines.lock().unwrap().iter().all(|l| !l.contains("secret")));
     }
 
     #[test]

@@ -18,6 +18,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.graphics.drawable.toBitmap
+import com.droiddeck.launcher.core.AppUiPrefs
 import com.droiddeck.launcher.session.SessionService
 import com.droiddeck.launcher.session.SessionState
 import kotlin.math.roundToInt
@@ -41,7 +42,7 @@ object HomeApp {
         val userSerial: Long = 0L,
     ) {
         val component get() = ComponentName(packageName, className)
-        val key get() = "$packageName/$className" + if (userSerial != 0L) "#$userSerial" else ""
+        val key get() = appKey(packageName, className, userSerial)
         val work get() = userSerial != 0L
     }
 
@@ -101,6 +102,9 @@ object HomeApp {
             ?: resolved.loadLabel(pm)?.toString()?.trim()?.takeIf { it.isNotEmpty() }
     }
 
+    private fun appKey(packageName: String, className: String, userSerial: Long) =
+        "$packageName/$className" + if (userSerial != 0L) "#$userSerial" else ""
+
     fun roleRequestIntent(context: Context): Intent? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
         val roles = context.getSystemService(RoleManager::class.java) ?: return null
@@ -116,13 +120,25 @@ object HomeApp {
         val pm = context.packageManager
         val own = Process.myUserHandle()
         val iconPx = (ICON_DP * context.resources.displayMetrics.density).roundToInt()
+        val densityDpi = context.resources.displayMetrics.densityDpi
+        val pack = IconPack.active(context)
+        val appColors = IconPack.appColors(context)
+        HomeIcons.load(context)
+        val overrides = HomeIcons.overrides
         val apps = users.userProfiles.flatMap { user ->
             val serial = if (user == own) 0L else users.getSerialNumberForUser(user)
             runCatching { launcher.getActivityList(null, user) }.getOrDefault(emptyList()).mapNotNull { info ->
                 val component = info.componentName
                 if (component.packageName == context.packageName && user == own) return@mapNotNull null
                 val label = info.label?.toString()?.trim().orEmpty().ifEmpty { component.packageName }
-                val icon = runCatching { info.getBadgedIcon(0).toBitmap(iconPx, iconPx) }.getOrNull()
+                val icon = runCatching {
+                    (overrides[appKey(component.packageName, component.className, serial)]
+                        ?.let { IconPack.drawable(context, it.pack, it.drawable, densityDpi) }
+                        ?: pack?.icon(component, densityDpi)
+                        ?: pack?.plated(info.getIcon(0), iconPx, densityDpi, appColors))
+                        ?.let { pm.getUserBadgedIcon(it, user) }
+                        ?.toBitmap(iconPx, iconPx)
+                }.getOrNull() ?: runCatching { info.getBadgedIcon(0).toBitmap(iconPx, iconPx) }.getOrNull()
                 val app = info.applicationInfo
                 val updated = if (user == own) runCatching { pm.getPackageInfo(component.packageName, 0).lastUpdateTime }.getOrNull() else null
                 @Suppress("DEPRECATION")
@@ -168,20 +184,24 @@ object HomeApp {
             .getShortcutIconDrawable(info, context.resources.displayMetrics.densityDpi)?.toBitmap(px, px)
     }.getOrNull()
 
-    fun trackRecents(app: android.app.Application) {
+    fun trackActivities(app: android.app.Application) {
         app.registerActivityLifecycleCallbacks(object : android.app.Application.ActivityLifecycleCallbacks {
-            override fun onActivityCreated(activity: android.app.Activity, savedInstanceState: android.os.Bundle?) = Unit
+            override fun onActivityCreated(activity: android.app.Activity, savedInstanceState: android.os.Bundle?) =
+                com.droiddeck.launcher.session.PipGuard.watch(activity, savedInstanceState)
             override fun onActivityStarted(activity: android.app.Activity) = Unit
             override fun onActivityResumed(activity: android.app.Activity) = syncRecents(activity)
             override fun onActivityPaused(activity: android.app.Activity) { if (activity is FrontEndActivity) syncRecents(activity) }
             override fun onActivityStopped(activity: android.app.Activity) = Unit
             override fun onActivitySaveInstanceState(activity: android.app.Activity, outState: android.os.Bundle) = Unit
-            override fun onActivityDestroyed(activity: android.app.Activity) = Unit
+            override fun onActivityDestroyed(activity: android.app.Activity) = com.droiddeck.launcher.session.PipGuard.destroyed(activity)
         })
     }
 
     private fun syncRecents(activity: android.app.Activity) =
-        keepOutOfRecents(activity, activity is FrontEndActivity && !SessionState.running && isDefault(activity))
+        keepOutOfRecents(
+            activity,
+            activity is FrontEndActivity && !SessionState.running && isDefault(activity) && AppUiPrefs.hideHomeFromRecents(activity),
+        )
 
     internal enum class RecentsStep { HIDE, SHOW, FORGET, NONE }
 
@@ -198,9 +218,6 @@ object HomeApp {
         val id = activity.taskId.toString()
         if (!hidden && id !in owned) return
         runCatching {
-            @Suppress("DEPRECATION")
-            fun idOf(task: android.app.ActivityManager.AppTask) =
-                if (Build.VERSION.SDK_INT >= 29) task.taskInfo.taskId else task.taskInfo.persistentId
             val tasks = activity.getSystemService(android.app.ActivityManager::class.java).appTasks
             val task = tasks.firstOrNull { idOf(it) == activity.taskId } ?: return
             val excluded = task.taskInfo.baseIntent.flags and Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS != 0
@@ -213,6 +230,10 @@ object HomeApp {
             prefs.edit().putStringSet("tasks", next).apply()
         }
     }
+
+    @Suppress("DEPRECATION")
+    private fun idOf(task: android.app.ActivityManager.AppTask) =
+        if (Build.VERSION.SDK_INT >= 29) task.taskInfo.taskId else task.taskInfo.persistentId
 
     fun startShortcut(context: Context, info: ShortcutInfo) {
         val task = generateSequence(context) { (it as? android.content.ContextWrapper)?.baseContext }
@@ -242,6 +263,30 @@ object HomeApp {
 
     fun isActiveSteamSession(): Boolean =
         SessionState.running && SessionState.mode == SessionService.MODE_STEAM
+
+    /** The front end's own task, never the caller's: a floating session can sit in a task the front end started. */
+    internal fun frontEndTask(context: Context, onTop: Boolean): android.app.ActivityManager.AppTask? {
+        val frontEnd = FrontEndActivity::class.java.name
+        val callerTask = (context as? android.app.Activity)?.taskId
+        val tasks = runCatching { context.getSystemService(android.app.ActivityManager::class.java)?.appTasks }.getOrNull().orEmpty()
+        return tasks.firstOrNull { task ->
+            runCatching {
+                val base = task.taskInfo.baseIntent.component
+                idOf(task) != callerTask && base != null && (!onTop || task.taskInfo.topActivity?.className == frontEnd) &&
+                    // The launcher icon starts the front end by its alias, and the task keeps that name.
+                    context.packageManager.getActivityInfo(base, PackageManager.MATCH_DISABLED_COMPONENTS)
+                        .run { targetActivity ?: name } == frontEnd
+            }.getOrDefault(false)
+        }
+    }
+
+    fun showFrontEnd(context: Context, intent: Intent = Intent(context, FrontEndActivity::class.java)) {
+        val own = frontEndTask(context, onTop = true)
+        val launch = Intent(intent).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        if (own != null && runCatching { own.startActivity(context, launch, null) }.isSuccess) return
+        // The session task shares the front end's affinity, so without MULTIPLE_TASK the front end lands inside the session's PiP window.
+        context.startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK))
+    }
 
     fun openSystemHomeSettings(context: Context) {
         try {

@@ -2,6 +2,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -89,6 +90,22 @@ EA_SCRIPT = r'''"installscript"
 }
 '''
 
+PHYSX_SCRIPT = r"""'installscript'
+{
+	'run process'
+	{
+		'PhysX Version'
+		{
+			'HasRunKey'		'HKEY_LOCAL_MACHINE\\SOFTWARE\\AGEIA Technologies'
+			'process 1'		'%INSTALLDIR%\\PhysX\\PhysX_SystemSoftware.exe'
+			'NoCleanUp'		'1'
+			'MinimumHasRunValue'		'81017'
+		}
+	}
+}
+""".replace("'", '"')
+PHYSX_KEY = "HKEY_LOCAL_MACHINE\\\\SOFTWARE\\\\AGEIA Technologies\tPhysX Version"
+
 
 class SeedRedistsTest(unittest.TestCase):
     def setUp(self):
@@ -127,6 +144,67 @@ class SeedRedistsTest(unittest.TestCase):
         self.game(library=sd)
         self.run_seed(str(sd))
         self.assertIn('"VCRedist2022"=dword:00000001', self.reg.read_text())
+
+    def manifest(self, name, build):
+        path = self.steam / "steamapps/appmanifest_77.acf"
+        path.write_text('"AppState"\n{\n\t"installdir"\t\t"%s"\n\t"buildid"\t\t"%s"\n}\n' % (name, build))
+        return path
+
+    def test_a_game_is_searched_again_only_when_its_build_changes(self):
+        late = self.steam / "steamapps/common/Late Game/installscript.vdf"
+        late.parent.mkdir(parents=True)
+        manifest = self.manifest("Late Game", "1")
+        self.run_seed()
+        late.write_text(GAME_SCRIPT)
+        manifest.write_text(manifest.read_text() + "\n")
+        self.run_seed()
+        self.assertNotIn("VCRedist2022", self.reg.read_text())
+        self.manifest("Late Game", "2")
+        self.run_seed()
+        self.assertIn('"VCRedist2022"=dword:00000001', self.reg.read_text())
+
+    def test_one_changed_game_leaves_the_other_games_unsearched(self):
+        other = self.game("Other Game").parent / "installscript_extra.vdf"
+        self.manifest("Late Game", "1")
+        self.run_seed()
+        other.write_text(GAME_SCRIPT.replace("VCRedist2022", "Unsearched"))
+        self.manifest("Late Game", "2")
+        self.run_seed()
+        self.assertNotIn("Unsearched", self.reg.read_text())
+
+    def test_a_call_that_names_its_scripts_does_not_search_the_libraries(self):
+        script = self.game()
+        named = self.tmp / "legacycompat/evaluatorscript_1.vdf"
+        named.parent.mkdir(parents=True)
+        named.write_text(GAME_SCRIPT.replace("VCRedist2022", "Named"))
+        env = dict(os.environ, DROIDDECK_LIBRARIES="", DROIDDECK_SEED_SCRIPTS=str(named))
+        subprocess.run(["bash", str(SCRIPT), str(self.steam)], env=env, capture_output=True, text=True, check=True)
+        reg = self.reg.read_text()
+        self.assertIn('"Named"=dword:00000001', reg)
+        self.assertNotIn("VCRedist2022", reg)
+        self.run_seed()
+        self.assertIn('"VCRedist2022"=dword:00000001', self.reg.read_text())
+        self.assertIn(str(script), (self.steam / ".droiddeck-game-scripts").read_text())
+
+    def test_a_removed_game_leaves_the_list(self):
+        script = self.game()
+        self.run_seed()
+        cache = self.steam / ".droiddeck-game-scripts"
+        self.assertIn(str(script), cache.read_text())
+        for manifest in (self.steam / "steamapps").glob("appmanifest_*.acf"):
+            manifest.unlink()
+        self.run_seed()
+        self.assertEqual("", cache.read_text())
+
+    def test_a_list_from_an_earlier_version_is_taken_over_without_a_search(self):
+        script = self.steam / "steamapps/common/Old Game/a/b/c/d/e/installscript.vdf"
+        script.parent.mkdir(parents=True)
+        script.write_text(GAME_SCRIPT)
+        self.manifest("Old Game", "1")
+        (self.steam / ".droiddeck-game-scripts").write_text("123 456\n%s\n" % script)
+        self.run_seed()
+        self.assertIn('"VCRedist2022"=dword:00000001', self.reg.read_text())
+        self.assertIn("\t%s\n" % script, (self.steam / ".droiddeck-game-scripts").read_text())
 
     def test_current_user_and_machine_markers_go_to_their_own_registries(self):
         self.game(script=GAME_SCRIPT + GAME_SCRIPT.replace("HKEY_LOCAL_MACHINE", "HKEY_CURRENT_USER").replace("VCRedist2022", "UserRedist"))
@@ -258,7 +336,7 @@ class SeedRedistsTest(unittest.TestCase):
         self.assertEqual(self.reg.read_text().count('"VCRedist2022"'), 1)
         self.run_seed()
         reg = self.reg.read_text()
-        self.assertEqual(reg.count('"VCRedist2022"'), 3, "the one left plus both views again")
+        self.assertEqual(reg.count('"VCRedist2022"'), 2, "the one left plus the lost one")
         self.assertTrue(any(b.startswith(wow) and '"VCRedist2022"' in b for b in reg.split("\n\n")))
 
     def test_a_vc_runtime_another_architecture_lost_is_seeded_again(self):
@@ -272,14 +350,68 @@ class SeedRedistsTest(unittest.TestCase):
         self.assertIn(arm64, reg)
         self.assertEqual(reg.count("[Software\\\\Microsoft\\\\VisualStudio\\\\14.0\\\\VC\\\\Runtimes\\\\x86]"), 2)
 
-    def test_a_marker_written_in_one_view_only_is_kept_as_it_is(self):
+    def test_a_marker_is_written_in_both_views_whatever_case_its_key_has(self):
         self.game(script=GAME_SCRIPT.replace("Software\\\\Valve\\\\Steam\\\\Apps\\\\CommonRedist\\\\vcredist\\\\2022", "SOFTWARE\\\\AGEIA Technologies").replace("VCRedist2022", "PhysX Version"))
         self.run_seed()
         once = self.reg.read_text()
-        self.assertEqual(once.count('"PhysX Version"=dword:00000001'), 1)
+        self.assertEqual(once.count('"PhysX Version"=dword:00000001'), 2)
+        self.assertIn("[Software\\\\Wow6432Node\\\\AGEIA Technologies]", once)
         result = self.run_seed()
         self.assertEqual(once, self.reg.read_text())
         self.assertNotIn("gone", result.stdout)
+
+    def physx(self):
+        values, section = {}, None
+        for line in self.reg.read_text().splitlines():
+            if line.startswith("["):
+                section = line[1:line.index("]")].lower()
+            elif line.startswith('"PhysX Version"='):
+                values[section] = int(line.rpartition(":")[2], 16)
+        return values
+
+    def physx_everywhere(self, value):
+        return {"software\\\\ageia technologies": value, "software\\\\wow6432node\\\\ageia technologies": value}
+
+    def test_a_marker_holds_the_minimum_its_script_asks_for(self):
+        self.game(script=PHYSX_SCRIPT)
+        self.run_seed()
+        self.assertEqual(self.physx(), self.physx_everywhere(81017))
+        once = self.reg.read_text()
+        self.run_seed()
+        self.assertEqual(once, self.reg.read_text())
+
+    def test_a_marker_seeded_below_the_minimum_is_raised(self):
+        self.reg.write_text('WINE REGISTRY Version 2\n\n[Software\\\\AGEIA Technologies] 1\n"PhysX Version"=dword:00000001\n')
+        (self.reg.parent / ".droiddeck-redists").write_text(PHYSX_KEY + "\n")
+        self.game(script=PHYSX_SCRIPT)
+        self.run_seed()
+        self.assertEqual(self.physx(), self.physx_everywhere(81017))
+
+    def test_a_lowered_marker_is_raised_again(self):
+        self.game(script=PHYSX_SCRIPT)
+        self.run_seed()
+        self.reg.write_text(self.reg.read_text().replace("dword:00013c79", "dword:00000001"))
+        self.run_seed()
+        self.assertEqual(self.physx(), self.physx_everywhere(81017))
+
+    def test_a_higher_value_an_installer_wrote_stays(self):
+        installed = '\n[Software\\\\%sAGEIA Technologies] 1\n"PhysX Version"=dword:00016345\n'
+        self.reg.write_text("WINE REGISTRY Version 2\n" + installed % "" + installed % "Wow6432Node\\\\")
+        for script in (PHYSX_SCRIPT, PHYSX_SCRIPT.replace("81017", "1")):
+            self.game(script=script)
+            self.run_seed()
+            self.assertEqual(self.physx(), self.physx_everywhere(0x16345))
+            self.assertEqual(self.reg.read_text().count('"PhysX Version"'), 2)
+
+    def test_the_highest_minimum_of_several_games_is_written(self):
+        self.game("A", PHYSX_SCRIPT.replace("81017", "0x16345"))
+        self.game("B", PHYSX_SCRIPT)
+        self.game("C", PHYSX_SCRIPT.replace("MinimumHasRunValue", "Other"))
+        self.run_seed()
+        self.assertEqual(self.physx(), self.physx_everywhere(0x16345))
+        once = self.reg.read_text()
+        self.run_seed()
+        self.assertEqual(once, self.reg.read_text())
 
     def test_an_evaluator_script_nested_deeper_is_read(self):
         script = self.tmp / "legacycompat/evaluatorscript_409710.vdf"
@@ -397,6 +529,62 @@ class SeedRedistsTest(unittest.TestCase):
         self.run_seed()
         self.assertEqual(self.reg.read_text().count('"Vulkan111080"'), 2)
 
+
+    def test_a_session_start_leaves_the_library_search_to_a_later_run(self):
+        self.game(script=GAME_SCRIPT.replace("Software\\\\Valve\\\\Steam\\\\Apps\\\\CommonRedist\\\\vcredist\\\\2022", "SOFTWARE\\\\AGEIA Technologies").replace("VCRedist2022", "PhysX Version"))
+        shim = self.tmp / "bin"
+        shim.mkdir()
+        go = self.tmp / "go"
+        (shim / "find").write_text('#!/bin/sh\ncase "$*" in *"installscript*"*) n=0; while [ ! -e "%s" ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n + 1)); done;; esac\nexec %s "$@"\n' % (go, shutil.which("find")))
+        (shim / "find").chmod(0o755)
+        env = dict(os.environ, DROIDDECK_LIBRARIES="", DROIDDECK_SEED_LATER="1", PATH="%s:%s" % (shim, os.environ["PATH"]))
+        marker = '"PhysX Version"=dword:00000001'
+        subprocess.run(["bash", str(SCRIPT), str(self.steam)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        self.assertNotIn(marker, self.reg.read_text())
+        go.touch()
+        deadline = time.monotonic() + 30
+        while marker not in self.reg.read_text() and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertIn(marker, self.reg.read_text())
+        before = self.reg.read_text()
+        subprocess.run(["bash", str(SCRIPT), str(self.steam)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        time.sleep(0.5)
+        self.assertEqual(before, self.reg.read_text())
+
+    def test_a_game_whose_search_failed_is_searched_again(self):
+        self.game()
+        broken = self.tmp / "broken"
+        broken.touch()
+        shim = self.tmp / "bin"
+        shim.mkdir()
+        (shim / "find").write_text('#!/bin/sh\n%s "$@"\n[ ! -e "%s" ]\n' % (shutil.which("find"), broken))
+        (shim / "find").chmod(0o755)
+        env = dict(os.environ, DROIDDECK_LIBRARIES="", PATH="%s:%s" % (shim, os.environ["PATH"]))
+        subprocess.run(["bash", str(SCRIPT), str(self.steam)], env=env, capture_output=True, check=True)
+        self.assertNotIn("VCRedist2022", self.reg.read_text())
+        broken.unlink()
+        subprocess.run(["bash", str(SCRIPT), str(self.steam)], env=env, capture_output=True, check=True)
+        self.assertIn('"VCRedist2022"=dword:00000001', self.reg.read_text())
+
+    def test_a_later_run_leaves_the_registry_alone_while_a_wine_server_runs(self):
+        self.game(script=GAME_SCRIPT.replace("Software\\\\Valve\\\\Steam\\\\Apps\\\\CommonRedist\\\\vcredist\\\\2022", "SOFTWARE\\\\AGEIA Technologies").replace("VCRedist2022", "PhysX Version"))
+        shim = self.tmp / "bin"
+        shim.mkdir()
+        (shim / "pgrep").write_text("#!/bin/sh\nexit 0\n")
+        (shim / "pgrep").chmod(0o755)
+        env = dict(os.environ, DROIDDECK_LIBRARIES="", DROIDDECK_SEED_LATER="1", PATH="%s:%s" % (shim, os.environ["PATH"]))
+        subprocess.run(["bash", str(SCRIPT), str(self.steam)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        cache = self.steam / ".droiddeck-game-scripts"
+        deadline = time.monotonic() + 30
+        while not (cache.exists() and "installscript" in cache.read_text().lower()) and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertIn("installscript", cache.read_text().lower())
+        time.sleep(1)
+        self.assertNotIn("PhysX Version", self.reg.read_text())
+        env.pop("DROIDDECK_SEED_LATER")
+        env["PATH"] = os.environ["PATH"]
+        subprocess.run(["bash", str(SCRIPT), str(self.steam)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        self.assertIn('"PhysX Version"=dword:00000001', self.reg.read_text())
 
     def evaluator(self, appid, install_script):
         script = self.tmp / ("legacycompat/evaluatorscript_%s.vdf" % appid)

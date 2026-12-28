@@ -19,10 +19,42 @@ object StoreInstalls {
         StoreGameSidecar(store, id, title, exe = "", cover = cover, hero = hero, state = StoreGameSidecar.STATE_INSTALLING).write(folder)
     }
 
+    fun beginOwn(folder: File, store: Store, id: String, title: String, cover: String?, hero: String?) = StoreGameSidecar.withoutUpdates {
+        requireOwn(folder, StoreGameSidecar.read(folder), store, id)
+        begin(folder, store, id, title, cover, hero)
+    }
+
+    fun markOwnUpdating(folder: File, store: Store, id: String) = StoreGameSidecar.withoutUpdates {
+        requireOwn(folder, StoreGameSidecar.read(folder), store, id)
+        markUpdating(folder)
+    }
+
+    fun isOwn(folder: File, store: Store, id: String): Boolean = StoreGameSidecar.read(folder)?.belongsTo(store, id) == true
+
+    private fun requireOwn(folder: File, record: StoreGameSidecar?, store: Store, id: String) {
+        if (record == null && StoreGameSidecar.file(folder).exists()) throw unreadable(folder)
+        if (record?.belongsTo(store, id) == false) throw java.io.IOException("${folder.name} belongs to ${record.title}")
+    }
+
+    private fun unreadable(folder: File) = java.io.IOException("the install record in ${folder.name} could not be read")
+
     @JvmStatic
-    fun markUpdating(folder: File) {
-        val before = StoreGameSidecar.read(folder) ?: return
-        if (!before.isInstalled) return
+    fun markUpdating(folder: File) = StoreGameSidecar.withoutUpdates {
+        val before = StoreGameSidecar.read(folder)
+        if (before == null && StoreGameSidecar.file(folder).exists()) throw unreadable(folder)
+        if (before?.isInstalled == true) writeUpdating(folder, before)
+    }
+
+    /** True once the record says the game is being updated; false when the record cannot be read or is neither installed nor updating. */
+    fun markUpdatingChecked(folder: File, owns: (StoreGameSidecar) -> Boolean = { true }): Boolean = StoreGameSidecar.withoutUpdates {
+        val before = StoreGameSidecar.read(folder)?.takeIf(owns) ?: return@withoutUpdates false
+        if (before.state == StoreGameSidecar.STATE_UPDATING) return@withoutUpdates true
+        if (!before.isInstalled) return@withoutUpdates false
+        writeUpdating(folder, before)
+        StoreGameSidecar.read(folder)?.let { it.state == StoreGameSidecar.STATE_UPDATING && owns(it) } == true
+    }
+
+    private fun writeUpdating(folder: File, before: StoreGameSidecar) {
         val stage = File.createTempFile(".droiddeck-update-", ".stage", folder)
         try {
             java.io.FileOutputStream(stage).use {
@@ -51,7 +83,7 @@ object StoreInstalls {
         try { StoreArt.fetchInto(folder, finished) } catch (e: Exception) { Log.w(TAG, "art for ${folder.name}: ${e.message}") }
         onStep?.invoke(2, STEPS)
         register(app)
-        AddedGames.single(app, folder.path)?.let { com.droiddeck.launcher.frontend.AutoComponents.refreshLater(app, Library.addedGame(app, it)) }
+        AddedGames.single(app, folder.path)?.takeUnless { it.linux || it.mac }?.let { com.droiddeck.launcher.frontend.AutoComponents.refreshLater(app, Library.addedGame(app, it)) }
         onStep?.invoke(STEPS, STEPS)
     }
 
@@ -80,7 +112,7 @@ object StoreInstalls {
             f.delete()
             if (i % step == 0) progress((i + 1).toFloat() / files.size)
         }
-        deleteTree(game.folder)
+        StoreGameSidecar.withoutUpdates { deleteTree(game.folder) }
         progress(1f)
         deleteTree(StoreInstallRoot.scratchDir(app, game.sidecar.store, game.sidecar.id))
         removed()
@@ -89,16 +121,69 @@ object StoreInstalls {
         StoresState.logLine("uninstalled \"${game.sidecar.title}\"")
     }
 
-    fun discard(context: Context, folder: File, caches: List<File>) {
+    private val discarding = HashMap<String, Int>()
+
+    fun isDiscarding(folder: File): Boolean = synchronized(discarding) { folder.absolutePath in discarding }
+
+    internal fun beginDiscard(folder: File) { synchronized(discarding) { discarding.merge(folder.absolutePath, 1, Int::plus) } }
+
+    internal fun endDiscard(folder: File) {
+        synchronized(discarding) {
+            discarding.computeIfPresent(folder.absolutePath) { _, n -> (n - 1).takeIf { it > 0 } }
+            (discarding as Object).notifyAll()
+        }
+    }
+
+    fun awaitDiscard(folder: File) {
+        synchronized(discarding) { while (folder.absolutePath in discarding) (discarding as Object).wait() }
+    }
+
+    private val started = ThreadLocal<MutableList<Thread>?>()
+
+    fun collectingDiscards(into: MutableList<Thread> = ArrayList(), block: () -> Unit): List<Thread> {
+        val previous = started.get()
+        started.set(into)
+        try {
+            block()
+        } finally {
+            started.set(previous)
+            previous?.addAll(into)
+        }
+        return into
+    }
+
+    /** [ready] runs on the cleanup thread first, and may wait for whatever is still writing the folder. */
+    fun discard(context: Context, folder: File, caches: List<File>, ready: () -> Boolean = { true }) {
         val app = context.applicationContext
-        Thread({
-            val sidecar = StoreGameSidecar.read(folder)
-            val keep = sidecar?.isInstalled == true || sidecar?.state == StoreGameSidecar.STATE_UPDATING
-            caches.forEach { deleteTree(it) }
-            if (!keep) deleteTree(folder)
-            StoresState.logLine(if (keep) "removed update caches for ${folder.name}; verified file swaps are retained" else "removed ${folder.name}")
-            StoresState.notifyLibraryChanged(app)
-        }, "store-cancel-clean").start()
+        inBackground(folder) { if (ready()) discardNow(app, folder, caches) }
+    }
+
+    fun deleteLater(dir: File) = inBackground(dir) { deleteTree(dir) }
+
+    private fun inBackground(folder: File, work: () -> Unit) {
+        beginDiscard(folder)
+        val worker = Thread({
+            try {
+                work()
+            } finally {
+                endDiscard(folder)
+            }
+        }, "store-cancel-clean")
+        started.get()?.add(worker)
+        worker.start()
+    }
+
+    @androidx.annotation.VisibleForTesting
+    internal var beforeDiscard: (File) -> Unit = {}
+
+    private fun discardNow(app: Context, folder: File, caches: List<File>) {
+        beforeDiscard(folder)
+        val sidecar = StoreGameSidecar.read(folder)
+        val keep = sidecar?.isInstalled == true || sidecar?.state == StoreGameSidecar.STATE_UPDATING
+        caches.forEach { deleteTree(it) }
+        if (!keep) deleteTree(folder)
+        StoresState.logLine(if (keep) "removed update caches for ${folder.name}; verified file swaps are retained" else "removed ${folder.name}")
+        StoresState.notifyLibraryChanged(app)
     }
 
     fun deleteTree(dir: File) {

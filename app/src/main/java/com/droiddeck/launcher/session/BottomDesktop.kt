@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
@@ -13,6 +14,7 @@ import android.os.Message
 import android.os.Messenger
 import android.util.Log
 import android.view.Surface
+import com.droiddeck.launcher.core.DeviceSupport
 import com.droiddeck.launcher.core.HostProcess
 import com.droiddeck.launcher.runtime.DesktopCatalog
 import com.droiddeck.launcher.runtime.LinuxRuntime
@@ -39,6 +41,8 @@ object BottomDesktop {
         val sessionDir: File,
         val generation: Int,
         val installed: Boolean,
+        val nativeUserland: Boolean,
+        val sharedStorage: File?,
     )
 
     @Volatile private var launch: Launch? = null
@@ -57,10 +61,13 @@ object BottomDesktop {
     private var pendingAttach: Message? = null
     /** The desktop guest's proot: -1 when there is none, 0 while it is being started. */
     @Volatile private var guestPid = -1
+    @Volatile var layout: com.droiddeck.launcher.input.GuestLayout? = null
+        private set
 
     /** The proot to freeze with the session when it pauses. */
     val suspendPid: Int get() = guestPid
-    private var guestGeneration = 0
+    @Volatile private var guestGeneration = 0
+    private val layoutLock = Any()
     var outputSize = 0 to 0
         private set
     private var attachedSurface: Surface? = null
@@ -89,10 +96,12 @@ object BottomDesktop {
         root: File,
         sessionDir: File,
         generation: Int,
+        nativeUserland: Boolean,
+        sharedStorage: File?,
         stillCurrent: () -> Boolean,
     ) {
         val prepared = Launch(ArrayList(guest), ArrayList(binds), sessionRoot, hostEnvironment.copyOf(), root, sessionDir, generation,
-            DesktopCatalog.desktopInstalled(root))
+            DesktopCatalog.desktopInstalled(root), nativeUserland, sharedStorage)
         synchronized(launchLock) { if (stillCurrent()) launch = prepared }
     }
 
@@ -192,7 +201,7 @@ object BottomDesktop {
         send(target, Message.obtain(null, Comp.MSG_POINTER, x, y))
     }
 
-    /** Button (3), wheel (4) and smooth-scroll (12) input, as `WaylandCompositor.nativeSendSceneInput` takes it. */
+    /** Button, wheel and finger-scroll input, using the `WaylandCompositor.SCENE_*` types `nativeSendSceneInput` takes. */
     fun sendScene(type: Int, a: Int, b: Int = 0) {
         val target = service ?: return
         send(target, Message.obtain(null, Comp.MSG_SCENE, type, a).apply {
@@ -215,6 +224,14 @@ object BottomDesktop {
 
     fun sendText(text: String) {
         val target = service ?: return
+        val keys = com.droiddeck.launcher.input.GuestKeys.softControlKeys(text)
+        if (keys != null) {
+            for (evdev in keys) {
+                sendKey(evdev, true)
+                sendKey(evdev, false)
+            }
+            return
+        }
         send(target, Message.obtain(null, Comp.MSG_TEXT).apply { data = Bundle().apply { putString(Comp.KEY_TEXT, text) } })
     }
 
@@ -309,20 +326,39 @@ object BottomDesktop {
             }
             val dir = File(current.sessionDir, "bottom-desktop").apply { mkdirs() }
             val runtime = runtimeDir(context).apply { mkdirs() }
+            val active = com.droiddeck.launcher.input.GuestLayout.active
+                ?.withGuestSettings(com.droiddeck.launcher.input.GuestLayout.guestSettings(current.root))
+            val layoutWritten = synchronized(layoutLock) {
+                if (generation != guestGeneration) return@Thread
+                runCatching { active?.writeTo(runtime) }
+                    .onFailure { Log.w(TAG, "could not write the keyboard layout", it) }.isSuccess
+                    .also { written -> layout = active.takeIf { written } }
+            }
             val imeDir = File(current.sessionRoot, "bottom-desktop-ime")
             main.post { if (generation == guestGeneration) watchIme(imeDir) }
-            val binds = LinuxRuntime.binds(context, current.sessionRoot, runtime, Environment.getExternalStorageDirectory(), current.binds)
-            val guest = ArrayList(current.guest).apply {
-                add("BL_WIDTH=$width")
-                add("BL_HEIGHT=$height")
-                add("BL_DEBUG_DIR=" + dir.path)
-                add("BL_TOP_SESSION=" + SessionState.mode)
-                add("BL_IME_DIR=" + imeDir.path)
+            val binds = LinuxRuntime.binds(context, current.sessionRoot, runtime, current.sharedStorage, current.binds)
+            val inherited = current.guest.filter { layoutWritten || !it.startsWith("XKB_") }
+            val guest = bottomDesktopEnvironment(context, inherited, current.sessionDir).apply {
+                if (DeviceSupport.mali()) SessionFiles.guardMaliRedraw(context, current.root, this)
+                add("DD_WIDTH=$width")
+                add("DD_HEIGHT=$height")
+                add("DD_DEBUG_DIR=" + dir.path)
+                add("DD_TOP_SESSION=" + SessionState.mode)
+                add("DD_IME_DIR=" + imeDir.path)
                 add(SCRIPT)
             }
-            val command = LinuxRuntime.commandWithBinds(context, current.root, binds, guest)
+            val command = if (current.nativeUserland) {
+                com.droiddeck.launcher.runtime.NativeGuest.command(current.root, guest.first(), guest.drop(1))
+            } else {
+                LinuxRuntime.commandWithBinds(context, current.root, binds, guest)
+            }
+            val environment = if (current.nativeUserland) {
+                val lseEmu = current.guest.lastOrNull { it.startsWith("LSE_EMU=") }?.substringAfter('=')
+                com.droiddeck.launcher.runtime.NativeGuest.sessionEnvironment(current.root, binds, guest.first(), SessionPrefs.guestHostname(context), lseEmu)
+                    .map { (k, v) -> "$k=$v" }.toTypedArray()
+            } else current.hostEnvironment
             val line = command.joinToString(" ") { it.replace("\\", "\\\\").replace(" ", "\\ ") }
-            val pid = HostProcess.start(line, current.hostEnvironment, current.root, { status ->
+            val pid = HostProcess.start(line, environment, current.root, { status ->
                 main.post {
                     if (generation != guestGeneration) return@post
                     Log.i(TAG, "the desktop ended ($status)")
@@ -357,6 +393,13 @@ object BottomDesktop {
             }
         }, "bottom-desktop-start").start()
     }
+}
+
+internal fun bottomDesktopEnvironment(
+    context: Context, parent: List<String>, sessionDir: File,
+    mali: Boolean = DeviceSupport.mali(), device: String = Build.DEVICE,
+) = ArrayList(parent).apply {
+    SessionPrefs.xwaylandRedraw(context).addToGuestEnvironment(this, mali, device, sessionDir)
 }
 
 internal fun desktopOutputSize(width: Int, height: Int, fullResolution: Boolean, targetShortSide: Float): Pair<Int, Int> {

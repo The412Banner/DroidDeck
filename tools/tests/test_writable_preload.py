@@ -13,6 +13,7 @@ PROGRAM = r"""
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 int main(int argc, char **argv) {
@@ -33,6 +34,13 @@ int main(int argc, char **argv) {
       int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
       ok = fd >= 0;
       if (fd >= 0) close(fd);
+    } else if (strcmp(op, "read") == 0) {
+      int fd = open(path, O_RDONLY);
+      ok = fd >= 0;
+      if (fd >= 0) close(fd);
+    } else if (strcmp(op, "stat") == 0) {
+      struct stat st;
+      ok = stat(path, &st) == 0;
     } else ok = 0;
     printf("%s %d\n", op, ok);
   }
@@ -49,13 +57,15 @@ class WritablePreloadTest(unittest.TestCase):
         build = cls.dir / "build"
         build.mkdir()
         (build / "program.c").write_text(PROGRAM)
-        cls.preload = build / "libblsession.so"
+        cls.preload = build / "libddsession.so"
         subprocess.run(["cc", "-shared", "-fPIC", "-O2", "-Wall", "-pthread", "-o", str(cls.preload),
                         *map(str, sorted(PRELOAD.glob("*.c"))), "-ldl"], check=True)
         cls.editor = build / "kate"
         subprocess.run(["cc", "-O2", "-o", str(cls.editor), str(build / "program.c")], check=True)
         cls.wine = build / "wine64-preloader"
         shutil.copy(cls.editor, cls.wine)
+        cls.server = build / "wineserver"
+        shutil.copy(cls.editor, cls.server)
 
     @classmethod
     def tearDownClass(cls):
@@ -103,6 +113,66 @@ class WritablePreloadTest(unittest.TestCase):
         out = self.run_as(self.wine, "access", self.ini, "write", self.ini, "create", self.locked / "new.tmp")
         self.assertEqual(out, {"access": "0", "write": "0", "create": "0"})
         self.assertEqual(self.ini.read_text(), "bUseThreadedAI=0\n")
+
+    def test_wineserver_opens_an_owned_folder_that_was_left_without_any_permission(self):
+        game = self.work / "World of Warcraft"
+        game.mkdir()
+        self.addCleanup(game.chmod, 0o700)
+        for program in (self.editor, self.wine):
+            game.chmod(0)
+            self.assertEqual(self.run_as(program, "read", game), {"read": "0"})
+            self.assertEqual(stat.S_IMODE(game.stat().st_mode), 0)
+        self.assertEqual(self.run_as(self.server, "read", game), {"read": "1"})
+        self.assertEqual(stat.S_IMODE(game.stat().st_mode), 0o700)
+
+    def test_wineserver_gets_through_shut_folders_on_the_way(self):
+        game = self.work / "World of Warcraft"
+        inner = game / "_retail_"
+        inner.mkdir(parents=True)
+        (inner / "Wow.exe").write_text("MZ")
+        for path in (inner / "Wow.exe", inner, game):
+            path.chmod(0)
+        self.addCleanup(inner.chmod, 0o700)
+        self.addCleanup(game.chmod, 0o700)
+        self.assertEqual(self.run_as(self.server, "read", inner / "Wow.exe"), {"read": "1"})
+
+    def test_a_windows_program_finds_a_file_behind_shut_folders(self):
+        drives = self.work / "pfx/dosdevices"
+        drives.mkdir(parents=True)
+        (drives / "c:").symlink_to("../drive_c")
+        game = self.work / "pfx/drive_c/World of Warcraft"
+        inner = game / "_retail_"
+        inner.mkdir(parents=True)
+        (inner / "Wow.exe").write_text("MZ")
+        for path in (inner, game):
+            path.chmod(0)
+        self.addCleanup(inner.chmod, 0o700)
+        self.addCleanup(game.chmod, 0o700)
+        self.assertEqual(self.run_as(self.wine, "stat", inner / "Wow.exe"), {"stat": "0"})
+        self.assertEqual(stat.S_IMODE(game.stat().st_mode), 0)
+        exe = drives / "c:/World of Warcraft/_retail_/Wow.exe"
+        self.assertEqual(self.run_as(self.wine, "stat", exe), {"stat": "1"})
+
+    def test_a_folder_that_only_lacks_the_way_in_is_left_alone(self):
+        drives = self.work / "pfx/dosdevices"
+        drives.mkdir(parents=True)
+        (drives / "c:").symlink_to("../drive_c")
+        game = self.work / "pfx/drive_c/Game"
+        game.mkdir(parents=True)
+        (game / "game.exe").write_text("MZ")
+        self.addCleanup(game.chmod, 0o700)
+        exe = drives / "c:/Game/game.exe"
+        for mode in (0o600, 0o400):
+            game.chmod(mode)
+            self.assertEqual(self.run_as(self.server, "read", exe), {"read": "0"})
+            self.assertEqual(self.run_as(self.wine, "stat", exe), {"stat": "0"})
+            self.assertEqual(stat.S_IMODE(game.stat().st_mode), mode)
+
+    def test_wineserver_leaves_other_modes_alone(self):
+        self.assertEqual(self.run_as(self.server, "write", self.ini, "create", self.locked / "new.tmp"),
+                         {"write": "0", "create": "0"})
+        self.assertEqual(stat.S_IMODE(self.ini.stat().st_mode), 0o400)
+        self.assertEqual(stat.S_IMODE(self.locked.stat().st_mode), 0o500)
 
 
 if __name__ == "__main__":

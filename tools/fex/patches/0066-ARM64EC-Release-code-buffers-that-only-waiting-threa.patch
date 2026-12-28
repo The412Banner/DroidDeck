@@ -1,0 +1,361 @@
+From 38f13767b0952e7951e00d86a4239986334fe244 Mon Sep 17 00:00:00 2001
+From: Kurt Himebauch <136133082+xXJSONDeruloXx@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 10:32:05 -0500
+Subject: [PATCH 66/66] ARM64EC: Release code buffers that only waiting threads
+ keep
+
+A thread takes over the latest code buffer when it compiles something. One that
+waits in native code never does, and keeps the buffer it last ran from. A game
+that fills the 128MB buffer several times while it loads kept seven of them, 890MB,
+for as long as its worker threads waited.
+
+After a memory call, give threads that have been outside of the JIT at the same
+place for a second the latest buffer, one per call. A flag that the JIT entry
+checks after it has set InSimulation keeps such a thread from entering meanwhile.
+---
+ FEXCore/Source/Interface/Context/Context.cpp  | 12 ++++
+ FEXCore/Source/Interface/Context/Context.h    |  3 +
+ FEXCore/Source/Interface/Core/CPUBackend.cpp  | 14 ++++
+ FEXCore/Source/Interface/Core/CPUBackend.h    |  5 ++
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp     |  6 +-
+ .../Core/SharedCodeBufferManager.cpp          |  2 +
+ .../Interface/Core/SharedCodeBufferManager.h  |  3 +
+ FEXCore/include/FEXCore/Core/Context.h        | 19 +++++
+ FEXCore/include/FEXCore/Core/CoreState.h      |  6 ++
+ Source/Windows/ARM64EC/Module.S               | 16 ++++-
+ Source/Windows/ARM64EC/Module.cpp             | 72 ++++++++++++++++++-
+ 11 files changed, 149 insertions(+), 9 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Context/Context.cpp b/FEXCore/Source/Interface/Context/Context.cpp
+index 75457fe..aefa77f 100644
+--- a/FEXCore/Source/Interface/Context/Context.cpp
++++ b/FEXCore/Source/Interface/Context/Context.cpp
+@@ -60,6 +60,18 @@ bool FEXCore::Context::ContextImpl::IsAddressInCodeBuffer(FEXCore::Core::Interna
+   return Thread->CPUBackend->IsAddressInCodeBuffer(Address) || CodeCache.IsAddressInMappedCodeBuffer(Address);
+ }
+ 
++bool FEXCore::Context::ContextImpl::HasOldCodeBuffers() const {
++  return CPU::CodeBuffer::Count.load(std::memory_order_relaxed) > 1;
++}
++
++bool FEXCore::Context::ContextImpl::HasOldCodeBuffer(FEXCore::Core::InternalThreadState* Thread) {
++  return Thread->CPUBackend->HasOldCodeBuffer();
++}
++
++fextl::shared_ptr<void> FEXCore::Context::ContextImpl::MoveToLatestCodeBuffer(FEXCore::Core::InternalThreadState* Thread) {
++  return Thread->CPUBackend->MoveToLatestCodeBuffer();
++}
++
+ bool FEXCore::Context::ContextImpl::RequiresRelocatableConstants() const {
+   // Support relocation when generating a cache or when generating reference code for validation
+   return CodeCache.IsGeneratingCache || FEXCore::Config::Get_ENABLECODECACHEVALIDATION() || DiskCache.IsWritingDiskCache();
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 2411840..4ea6d92 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -237,6 +237,9 @@ public:
+   void ConfigureAOTGen(FEXCore::Core::InternalThreadState* Thread, fextl::set<uint64_t>* ExternalBranches, uint64_t SectionMaxAddress) override;
+ 
+   bool IsAddressInCodeBuffer(FEXCore::Core::InternalThreadState* Thread, uintptr_t Address) const override;
++  bool HasOldCodeBuffers() const override;
++  bool HasOldCodeBuffer(FEXCore::Core::InternalThreadState* Thread) override;
++  fextl::shared_ptr<void> MoveToLatestCodeBuffer(FEXCore::Core::InternalThreadState* Thread) override;
+ 
+   // returns false if a handler was already registered
+   std::optional<CustomIRResult>
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.cpp b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+index ac39051..648c3eb 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.cpp
++++ b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+@@ -338,6 +338,20 @@ namespace CPU {
+     return nullptr;
+   }
+ 
++  bool CPUBackend::HasOldCodeBuffer() {
++    return CurrentCodeBuffer != SharedCodeBuffers.GetLatest();
++  }
++
++  fextl::shared_ptr<CodeBuffer> CPUBackend::MoveToLatestCodeBuffer() {
++    auto Prev = CheckCodeBufferUpdate();
++    if (Prev) {
++      Allocator::VirtualDontNeed(ThreadState->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++      auto lk = ThreadState->LookupCache->AcquireWriteLock();
++      ThreadState->LookupCache->ChangeGuestToHostMapping(*Prev, *CurrentCodeBuffer->LookupCache, lk);
++    }
++    return Prev;
++  }
++
+   bool CPUBackend::IsAddressInCodeBuffer(uintptr_t Address) const {
+     const auto CheckCodeBuffer = [](const CodeBuffer& Buffer, uintptr_t Address) {
+       const auto BufferPtr = reinterpret_cast<uintptr_t>(Buffer.GetBufferBase());
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.h b/FEXCore/Source/Interface/Core/CPUBackend.h
+index 1d19bc1..b093f4f 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.h
++++ b/FEXCore/Source/Interface/Core/CPUBackend.h
+@@ -138,6 +138,11 @@ namespace CPU {
+     [[nodiscard]]
+     fextl::shared_ptr<CodeBuffer> CheckCodeBufferUpdate();
+ 
++    bool HasOldCodeBuffer();
++
++    // Like CheckCodeBufferUpdate, and drops everything the thread remembers of the old one.
++    fextl::shared_ptr<CodeBuffer> MoveToLatestCodeBuffer();
++
+   protected:
+     // Max spill slot size in bytes. We need at most 32 bytes
+     // to be able to handle a 256-bit vector store to a slot.
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 223551d..8fca57d 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -832,11 +832,7 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
+   LOGMAN_THROW_A_FMT(CurrentCodeBuffer->LookupCache.get() == ThreadState->LookupCache->Shared, "INVARIANT VIOLATED: SharedLookupCache "
+                                                                                                "doesn't match up!\n");
+   // Bring CodeBuffer up to date
+-  if (auto Prev = CheckCodeBufferUpdate()) {
+-    Allocator::VirtualDontNeed(ThreadState->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
+-    auto lk = ThreadState->LookupCache->AcquireWriteLock();
+-    ThreadState->LookupCache->ChangeGuestToHostMapping(*Prev, *CurrentCodeBuffer->LookupCache, lk);
+-  }
++  MoveToLatestCodeBuffer();
+ 
+   // Attempt to allocate a buffer from the SharedCodeBuffers.
+   while (AllocatedInfo.BufferAllocationOffset == nullptr) {
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+index eee5023..bc47ce1 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -39,9 +39,11 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
+ 
+   CodeBufferEnd = Ptr + UsableSize();
+   CodeBufferOffset = Ptr;
++  ++Count;
+ }
+ 
+ CodeBuffer::~CodeBuffer() {
++  --Count;
+   FEXCore::Allocator::VirtualFree(Ptr, AllocatedSize);
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+index be7de21..b2496d6 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+@@ -23,6 +23,9 @@ namespace FEXCore::CPU {
+ struct CodeBuffer {
+   fextl::unique_ptr<GuestToHostMap> LookupCache;
+ 
++  // How many there are in this process.
++  static inline std::atomic<uint32_t> Count {};
++
+   CodeBuffer(size_t Size, bool ShouldBeNamed);
+   CodeBuffer(const CodeBuffer&) = delete;
+   CodeBuffer& operator=(const CodeBuffer&) = delete;
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+index 854c5ce..fd742a2 100644
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -161,6 +161,25 @@ public:
+    */
+   FEX_DEFAULT_VISIBILITY virtual bool IsAddressInCodeBuffer(FEXCore::Core::InternalThreadState* Thread, uintptr_t Address) const = 0;
+ 
++  /**
++   * @brief Cheap check if there is more than one code buffer, no locks needed.
++   */
++  FEX_DEFAULT_VISIBILITY virtual bool HasOldCodeBuffers() const = 0;
++
++  /**
++   * @brief Checks if a thread still keeps a code buffer that isn't the latest one. CodeInvalidationMutex must be uniquely locked.
++   */
++  FEX_DEFAULT_VISIBILITY virtual bool HasOldCodeBuffer(FEXCore::Core::InternalThreadState* Thread) = 0;
++
++  /**
++   * @brief Gives a thread that is outside of the JIT, and can't enter it meanwhile, the latest code buffer.
++   *
++   * CodeInvalidationMutex must be uniquely locked.
++   *
++   * @return The thread's reference to the old code buffer. Dropping the last one is slow, so do that without locks held.
++   */
++  FEX_DEFAULT_VISIBILITY virtual fextl::shared_ptr<void> MoveToLatestCodeBuffer(FEXCore::Core::InternalThreadState* Thread) = 0;
++
+   /**
+    * @brief Informs the context if hardware TSO is supported.
+    * Once hardware TSO is enabled, then TSO emulation through atomics is disabled and relies on the hardware.
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+index 98ba8e1..64fdfc0 100644
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -479,12 +479,18 @@ struct CpuStateFrame {
+ #ifdef _WIN32
+   // Set by the kernel on ARM64EC whenever the JIT should cooperatively suspend running guest code.
+   uint32_t SuspendDoorbell {};
++  // Set on ARM64EC while another thread gives this one the latest code buffer. The JIT isn't entered until it is clear again.
++  // Read at a fixed offset from SuspendDoorbell when entering the JIT.
++  uint32_t CodeBufferSwitch {};
+ #endif
+ 
+   // Pointers that the JIT needs to load to remove relocations
+   JITPointers Pointers;
+ };
+ static_assert(offsetof(CpuStateFrame, State) == 0, "CPUState must be first member in CpuStateFrame");
++#ifdef _WIN32
++static_assert(offsetof(CpuStateFrame, CodeBufferSwitch) == offsetof(CpuStateFrame, SuspendDoorbell) + 4);
++#endif
+ static_assert(offsetof(CpuStateFrame, Pointers) % 8 == 0, "JITPointers need to be aligned to 8 bytes");
+ static_assert(offsetof(CpuStateFrame, Pointers) + sizeof(CpuStateFrame::Pointers) <= 32760, "JITPointers maximum pointer needs to be less "
+                                                                                             "than architecture maximum 32768");
+diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
+index 6c30224..8071ab2 100644
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -34,7 +34,13 @@ ExitToX64:
+ enter_jit:
+   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+   mov w16, #1
+-  strb w16, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
++  stlrb w16, [x17] // ChpeV2CpuAreaInfo->InSimulation
++  ldr x16, [x17, #0x20] // ChpeV2CpuAreaInfo->SuspendDoorbell
++  add x16, x16, #4 // CpuStateFrame->CodeBufferSwitch
++1:
++  ldar w17, [x16] // Ordered after the store above, see ReleaseOldCodeBuffer
++  cbnz w17, 1b
++  ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+   ldr x16, [x17, #0x40] // ChpeV2CpuAreaInfo->EmulatorData[2] - DispatcherLoopTopEnterEC
+   br x16 // DispatcherLoopTopEnterEC(RIP:x9, CPUArea:x17)
+ 
+@@ -47,6 +53,14 @@ BeginSimulation:
+   ldr x0, [x17, #0x18] // ChpeV2CpuAreaInfo->ContextAmd64
+   bl "#SyncThreadContext"
+   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
++  mov w16, #1
++  stlrb w16, [x17] // ChpeV2CpuAreaInfo->InSimulation
++  ldr x16, [x17, #0x20] // ChpeV2CpuAreaInfo->SuspendDoorbell
++  add x16, x16, #4 // CpuStateFrame->CodeBufferSwitch
++1:
++  ldar w17, [x16]
++  cbnz w17, 1b
++  ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+   ldr x16, [x17, #0x48] // ChpeV2CpuAreaInfo->EmulatorData[3] - DispatcherLoopTopEnterECFillSRA
+   mov x11, #0 // Zero ENTRY_FILL_SRA_SINGLE_INST_REG to avoid single step
+   br x16 // DispatcherLoopTopEnterECFillSRA(SingleInst:x10, CPUArea:x17)
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index c14e937..39d013d 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -52,6 +52,7 @@ $end_info$
+ #include "Windows/Common/SHMStats.h"
+ 
+ #include <atomic>
++#include <chrono>
+ #include <cstdint>
+ #include <cstdio>
+ #include <type_traits>
+@@ -143,8 +144,13 @@ struct FrontendThreadData {
+   FEX::Windows::ScopedHandle ThreadHandle;
+   bool InLockedRWXRead {};
+   bool InLockedRWXWrite {};
+-  FrontendThreadData(FEX::Windows::ScopedHandle&& ThreadHandle)
+-    : ThreadHandle {std::move(ThreadHandle)} {}
++  ThreadCPUArea CPUArea;
++  // Where the thread left the JIT when it was last looked at, and since when it is there.
++  uint64_t WaitingRIP {};
++  uint64_t WaitingSince {};
++  FrontendThreadData(FEX::Windows::ScopedHandle&& ThreadHandle, ThreadCPUArea CPUArea)
++    : ThreadHandle {std::move(ThreadHandle)}
++    , CPUArea {CPUArea} {}
+ };
+ 
+ namespace {
+@@ -1253,6 +1259,64 @@ NTSTATUS ResetToConsistentState(EXCEPTION_RECORD* Exception, CONTEXT* GuestConte
+   return STATUS_SUCCESS;
+ }
+ 
++// A thread keeps its code buffer until it compiles something, so one that waits in native code for minutes keeps up to 128MB that
++// nothing runs from anymore. Gives one such thread the latest buffer, which frees the old one with its last user.
++static void ReleaseOldCodeBuffer() {
++  static constexpr uint64_t CheckInterval = 250;
++  static constexpr uint64_t WaitTime = 1000;
++  static std::atomic<uint64_t> NextCheck {};
++
++  const auto Self = GetCPUArea();
++  if (!CTX->HasOldCodeBuffers() || Self.Area->InSimulation) {
++    return;
++  }
++  const uint64_t Now =
++    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++  if (Now < NextCheck.load(std::memory_order_relaxed)) {
++    return;
++  }
++
++  // Declared first to be dropped without the locks.
++  fextl::shared_ptr<void> OldCodeBuffer;
++  std::scoped_lock Lock(ThreadCreationMutex);
++  if (Now < NextCheck.load(std::memory_order_relaxed)) {
++    return;
++  }
++  // Also keeps the allocation calls below from coming back here.
++  NextCheck = Now + CheckInterval;
++
++  std::scoped_lock CodeLock(CTX->GetCodeInvalidationMutex());
++  for (auto& [TID, Thread] : Threads) {
++    auto* Data = GetFrontendThreadData(Thread);
++    auto* Area = Data->CPUArea.Area;
++    if (!CTX->HasOldCodeBuffer(Thread)) {
++      continue;
++    }
++    const auto InJIT = [Area] {
++      return __atomic_load_n(&Area->InSimulation, __ATOMIC_ACQUIRE) || __atomic_load_n(&Area->InSyscallCallback, __ATOMIC_ACQUIRE);
++    };
++    const uint64_t RIP = Thread->CurrentFrame->State.rip;
++    if (InJIT() || RIP != Data->WaitingRIP || !Data->WaitingSince) {
++      Data->WaitingRIP = RIP;
++      Data->WaitingSince = Now;
++      continue;
++    }
++    if (OldCodeBuffer || Now - Data->WaitingSince < WaitTime) {
++      continue;
++    }
++
++    // Either the thread sees this and waits before it enters the JIT, or it is seen to be in there.
++    auto* Switch = &Thread->CurrentFrame->CodeBufferSwitch;
++    __atomic_store_n(Switch, 1, __ATOMIC_SEQ_CST);
++    __atomic_thread_fence(__ATOMIC_SEQ_CST);
++    if (!InJIT()) {
++      OldCodeBuffer = CTX->MoveToLatestCodeBuffer(Thread);
++      NextCheck = Now;
++    }
++    __atomic_store_n(Switch, 0, __ATOMIC_RELEASE);
++  }
++}
++
+ void NotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL After, NTSTATUS Status) {
+   if (!InvalidationTracker || !GetCPUArea().ThreadState()) {
+     return;
+@@ -1274,6 +1338,7 @@ void NotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL
+       InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot);
+     }
+     ThreadCreationMutex.unlock();
++    ReleaseOldCodeBuffer();
+   }
+ }
+ 
+@@ -1290,6 +1355,7 @@ void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NT
+       InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true);
+     }
+     ThreadCreationMutex.unlock();
++    ReleaseOldCodeBuffer();
+   }
+ }
+ 
+@@ -1531,7 +1597,7 @@ NTSTATUS ThreadInit() {
+   Exception::LoadStateFromECContext(Thread, CPUArea.ContextAmd64().AMD64_Context);
+ 
+   Thread->FrontendPtr =
+-    new FrontendThreadData(FEX::Windows::DupHandle(GetCurrentThread(), THREAD_QUERY_INFORMATION | THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT));
++    new FrontendThreadData(FEX::Windows::DupHandle(GetCurrentThread(), THREAD_QUERY_INFORMATION | THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT), CPUArea);
+ 
+   {
+     auto ThreadTID = GetCurrentThreadId();
+-- 
+2.43.0
+

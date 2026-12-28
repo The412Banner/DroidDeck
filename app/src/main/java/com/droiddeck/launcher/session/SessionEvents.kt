@@ -22,12 +22,15 @@ object SessionEvents {
             SessionState.failureCode = null
             SessionState.failureMessage = null
             SessionState.failureStatus = null
+            SessionState.endedByChildLimit = false
+            SessionState.limitedRetry = null
             SessionState.logDirectory = dir
             SessionState.logFile = File(dir, "session.log")
             SessionState.eventsFile = File(dir, "events.jsonl")
             SessionState.guestPid = -1
             SessionState.installing = null
             SessionState.stopRequested = false
+            SessionState.gameLaunchPending = false
             SessionState.program = null
             SessionState.programArgs = emptyList()
             SessionState.steamUi = null
@@ -72,6 +75,17 @@ object SessionEvents {
             }
         } catch (e: Exception) {
             Log.w(TAG, "writing ${target.name}", e)
+        }
+    }
+
+    inline fun <T> step(name: String, block: () -> T): T {
+        val dir = SessionState.logDirectory ?: SessionPaths.current()
+        record("start.step", mapOf("step" to name, "state" to "begin"), dir)
+        val began = android.os.SystemClock.elapsedRealtime()
+        try {
+            return block()
+        } finally {
+            record("start.step", mapOf("step" to name, "state" to "end", "ms" to android.os.SystemClock.elapsedRealtime() - began), dir)
         }
     }
 

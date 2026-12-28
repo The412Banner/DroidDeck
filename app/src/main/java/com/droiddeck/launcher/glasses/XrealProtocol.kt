@@ -13,6 +13,7 @@ internal object XrealProtocol {
     const val REPORT = 0x2836
     const val GET_DISPLAY = 0x275e
     const val SET_DISPLAY = 0x275f
+    const val GET_INPUT = 0x2821
     const val SET_INPUT = 0x2822
     const val SET_BRIGHTNESS = 0x271c
     const val SET_DIMMER = 0x2727
@@ -70,6 +71,7 @@ internal object XrealProtocol {
     }
 
     fun acknowledged(payload: ByteArray) = payload.contentEquals(byteArrayOf(0x22, 0))
+    fun busy(payload: ByteArray) = payload.contentEquals(byteArrayOf(0x22, 3, 8, 0x89.toByte(), 0x27))
     fun numeric(payload: ByteArray): Int? = if (payload.size == 4 &&
         payload[0] == 0x22.toByte() && payload[1] == 2.toByte() && payload[2] == 0x10.toByte() &&
         payload[3].toInt() in 0..127) payload[3].toInt() else null

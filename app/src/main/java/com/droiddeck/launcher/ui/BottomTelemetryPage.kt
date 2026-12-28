@@ -55,7 +55,6 @@ import com.droiddeck.launcher.hud.DroidDeckHudConfig
 import com.droiddeck.launcher.hud.DroidDeckHudHost
 import com.droiddeck.launcher.hud.FrameStats
 import com.droiddeck.launcher.hud.GameFrameFeed
-import com.droiddeck.launcher.hud.HudFrames
 import com.droiddeck.launcher.hud.HudMetrics
 import com.droiddeck.launcher.hud.KeyValueSet
 import com.droiddeck.launcher.hud.MangoReadings
@@ -144,7 +143,7 @@ fun BottomTelemetryPage(fps: () -> Float?, runningGame: () -> String? = { null }
     var perfTick by remember { mutableIntStateOf(0) }
     var traceTick by remember { mutableIntStateOf(0) }
     var clock by remember { mutableStateOf("") }
-    val frames = remember { GameFrameFeed(File(LinuxRuntime.rootDir(context), HudFrames.PATH)) }
+    val frames = remember { GameFrameFeed.forRoot(LinuxRuntime.rootDir(context)) }
     DisposableEffect(frames) { onDispose { frames.close() } }
     val currentFps = { if (frames.live) frames.stats.fps else fps() }
     var hud by remember { mutableStateOf(StatsHud.from(SessionPrefs.statsHud(context))) }
@@ -154,7 +153,7 @@ fun BottomTelemetryPage(fps: () -> Float?, runningGame: () -> String? = { null }
     var gpuName by remember { mutableStateOf("") }
     var proton by remember { mutableStateOf<String?>(null) }
     var playedSeconds by remember { mutableStateOf<Long?>(null) }
-    var cover by remember { mutableStateOf<File?>(null) }
+    var cover by remember(running) { mutableStateOf<File?>(null) }
     var coreGroups by remember { mutableStateOf<List<CoreGroup>>(emptyList()) }
     var thresholds by remember { mutableStateOf<Map<HudMetrics.TempSensor, HudMetrics.Thresholds>>(emptyMap()) }
     val tempDisplay = remember { HudMetrics.TempDisplay.from(KeyValueSet(DroidDeckHudConfig.encode(DroidDeckHudConfig.load(context)))) }
@@ -316,6 +315,7 @@ fun BottomTelemetryPage(fps: () -> Float?, runningGame: () -> String? = { null }
                         } else "",
                         refreshHz = hz, proton = proton, device = device, gpuName = gpuName, fanRpm = fanRpm,
                         title = title, cover = cover, played = playedSeconds?.let(::playedText), clock = clock,
+                        steamClient = running == null && steamClient != null,
                         fpsHistory = fpsHistory.snapshot(), cpuHistory = cpuHistory.snapshot(), gpuHistory = gpuHistory.snapshot(),
                         historySeconds = maxOf(fpsHistory.spanSeconds(), cpuHistory.spanSeconds(), gpuHistory.spanSeconds()),
                         graphEnd = graphEnd,

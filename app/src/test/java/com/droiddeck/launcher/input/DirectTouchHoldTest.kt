@@ -16,6 +16,7 @@ import org.robolectric.annotation.Config
 class DirectTouchHoldTest {
     private val touches = mutableListOf<String>()
     private val buttons = mutableListOf<String>()
+    private var steamKeyboard = false
     private val hold = DirectTouchHold(8f, object : PointerGestures.Listener {
         override fun onMove(x: Float, y: Float) {}
         override fun onButton(button: Int, pressed: Boolean, x: Float, y: Float) {
@@ -29,7 +30,7 @@ class DirectTouchHoldTest {
         override fun move(pointerId: Int, x: Float, y: Float) { touches += "move $pointerId at $x,$y" }
         override fun up(pointerId: Int, x: Float, y: Float) { touches += "up $pointerId at $x,$y" }
         override fun cancel() { touches += "cancel" }
-    }).also { it.configure(TouchGestureConfig(longPressEnabled = true, longPressDelay = 500)) }
+    }, { steamKeyboard }).also { it.configure(TouchGestureConfig(longPressEnabled = true, longPressDelay = 500)) }
 
     @Test fun holdClicksRightWithoutTouchingTheGame() {
         touch(MotionEvent.ACTION_DOWN)
@@ -65,6 +66,22 @@ class DirectTouchHoldTest {
         touch(MotionEvent.ACTION_UP, 60f)
         advance(50)
         assertEquals("up 0 at 60.0,30.0", touches.last())
+    }
+
+    @Test fun aHeldKeyOfSteamsKeyboardStaysATouch() {
+        steamKeyboard = true
+        touch(MotionEvent.ACTION_DOWN)
+        assertEquals(listOf("down 0 at 40.0,30.0"), touches)
+        advance(2000)
+        assertTrue(buttons.isEmpty())
+        touch(MotionEvent.ACTION_UP)
+        advance(50)
+        assertEquals(listOf("down 0 at 40.0,30.0", "up 0 at 40.0,30.0"), touches)
+        steamKeyboard = false
+        touch(MotionEvent.ACTION_DOWN)
+        advance(500)
+        assertEquals(listOf("true at 40.0,30.0"), buttons)
+        hold.cancel()
     }
 
     @Test fun dragForwardsTheTouchOnceItMoves() {
@@ -199,6 +216,25 @@ class DirectTouchHoldTest {
             listOf("down 0 at 40.0,30.0", "down 1 at 60.0,30.0", "up 0 at 40.0,30.0", "up 1 at 60.0,30.0"),
             touches,
         )
+    }
+
+    @Test fun aDragLiftsAtOnce() {
+        touch(MotionEvent.ACTION_DOWN)
+        touch(MotionEvent.ACTION_MOVE, 80f)
+        advance(80)
+        touches.clear()
+        touch(MotionEvent.ACTION_UP, 80f)
+        assertEquals(listOf("up 0 at 80.0,30.0"), touches)
+    }
+
+    @Test fun aTapStaysPressedLongEnoughToBeSeen() {
+        touch(MotionEvent.ACTION_DOWN)
+        advance(10)
+        touch(MotionEvent.ACTION_UP)
+        advance(49)
+        assertEquals(listOf("down 0 at 40.0,30.0"), touches)
+        advance(1)
+        assertEquals(listOf("down 0 at 40.0,30.0", "up 0 at 40.0,30.0"), touches)
     }
 
     private fun advance(ms: Long) = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))

@@ -51,6 +51,18 @@ class VkDmabufQuarantineTest(unittest.TestCase):
             # One surface per buffer in these scenarios: never shown elsewhere.
             helpers += ['static int buffer_shown_elsewhere(struct wl_resource *b, const struct surface *e) '
                         '{ (void)b; (void)e; return 0; }']
+        if re.search(r'^static void release_due_buffers\(void\) \{', comp, re.M):
+            helpers += ['static void release_due_buffers(void);', 'static void arm_release_timer(void);',
+                        function(comp, 'sync_holder')]
+            names.insert(names.index('on_release_timer'), 'release_due_buffers')
+        if re.search(r'\bstatic int64_t limit_even_interval\(', comp):
+            helpers += ['static int64_t g_panel_period_ns;', function(comp, 'limit_even_interval')]
+        depth = re.search(r'^#define RELEASE_PACE_DEPTH \d+$', comp, re.M)
+        if depth:
+            helpers += [depth.group(0),
+                        'static void describe(const struct surface *s, char *out, size_t size) '
+                        '{ (void)s; if (size) out[0] = 0; }',
+                        'static void droiddeck_log(const char *tag, const char *fmt, ...) { (void)tag; (void)fmt; }']
         if re.search(r'\bvolatile int g_release_unpaced;', comp):
             # Releases stay paced in these scenarios (fps limit -1 sends them at once).
             helpers.insert(0, 'static int g_release_unpaced;')
@@ -63,6 +75,9 @@ class VkDmabufQuarantineTest(unittest.TestCase):
                          'ahb_swapchain_surface_gone')]
         structs = re.search(r'struct pending_release \{.*?\n\};', comp, re.S).group() + '\n' + \
             re.search(r'struct ahb_buf \{.*?\n\};', ahb, re.S).group()
+        choice = re.search(r'^static struct surface \*g_choice_for;$', ahb, re.M)
+        if choice:
+            structs += '\n' + choice.group()
         harness = Path(__file__).with_name('vk_dmabuf_quarantine_test.c').read_text()
         harness = harness.replace('/* PRODUCTION_STRUCTS */', structs)
         harness = harness.replace('/* PRODUCTION_FUNCTIONS */', '\n'.join([query] + comp_functions + ahb_functions))

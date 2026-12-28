@@ -20,11 +20,16 @@ import android.provider.Settings
 import android.util.Log
 import com.droiddeck.launcher.core.SessionPart
 import com.droiddeck.launcher.core.WifiDiscovery
+import com.droiddeck.launcher.session.SessionPrefs
 import java.io.File
 import java.io.IOException
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.nio.file.Files
+import java.nio.file.StandardOpenOption
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -46,8 +51,12 @@ class LinuxNetworkLinkComponent(
     private var scanRequestStamp = 0L
     private var lastScanRequest = -SCAN_INTERVAL_MS
     @Volatile private var lastNamesAllowed = false
+    private var sharesDns = false
     private val scanRequests = object : Runnable {
         override fun run() {
+            if (wifiReceiver == null) return
+            // A short-lived process such as Xbox sign-in may have owned the socket.
+            GuestNameService.ensureStarted(rootDir)
             if (canReadWifiNames() != lastNamesAllowed) {
                 synchronized(lock) { writeNetworkState(currentProperties, currentCapabilities) }
                 requestWifiScan()
@@ -61,14 +70,23 @@ class LinuxNetworkLinkComponent(
         }
     }
 
-    fun publish() = synchronized(lock) {
+    /** [details]: also the state only a session's NetworkManager reads, which can name nearby Wi-Fi networks. */
+    fun publish(details: Boolean = true) = synchronized(lock) {
+        GuestNameService.ensureStarted(rootDir)
         currentNetwork = connectivity.activeNetwork
         currentProperties = currentNetwork?.let(connectivity::getLinkProperties)
         currentCapabilities = currentNetwork?.let(connectivity::getNetworkCapabilities)
-        write(currentProperties, currentCapabilities)
+        if (details) write(currentProperties, currentCapabilities)
+        else {
+            writeLink(currentProperties, currentCapabilities)
+            writeResolver(currentProperties)
+        }
     }
 
     override fun start() {
+        GuestNameService.ensureStarted(rootDir)
+        if (!sharesDns) GuestDnsServer.acquire(rootDir)
+        sharesDns = true
         val registered = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) = synchronized(lock) {
                 currentNetwork = network
@@ -106,13 +124,15 @@ class LinuxNetworkLinkComponent(
                 synchronized(lock) { writeNetworkState(currentProperties, currentCapabilities) }
             }
         }
-        appContext.registerReceiver(receiver, IntentFilter().apply {
+        val wifiFilter = IntentFilter().apply {
             addAction(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION)
             addAction(WifiManager.RSSI_CHANGED_ACTION)
             addAction(WifiManager.WIFI_STATE_CHANGED_ACTION)
             addAction(WifiManager.NETWORK_STATE_CHANGED_ACTION)
             addAction(LocationManager.MODE_CHANGED_ACTION)
-        })
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 33) appContext.registerReceiver(receiver, wifiFilter, Context.RECEIVER_NOT_EXPORTED)
+        else appContext.registerReceiver(receiver, wifiFilter)
         wifiReceiver = receiver
         scanRequestStamp = File(rootDir, "etc/droiddeck-wifi-scan-request").lastModified()
         scanHandler.post(scanRequests)
@@ -120,6 +140,8 @@ class LinuxNetworkLinkComponent(
     }
 
     override fun stop() {
+        if (sharesDns) GuestDnsServer.release(rootDir)
+        sharesDns = false
         scanHandler.removeCallbacks(scanRequests)
         wifiReceiver?.let { receiver ->
             try {
@@ -153,18 +175,20 @@ class LinuxNetworkLinkComponent(
     }
 
     private fun write(properties: LinkProperties?, capabilities: NetworkCapabilities?) {
-        val file = File(rootDir, LINK_FILE)
         synchronized(lock) {
-            try {
-                file.parentFile?.mkdirs()
-                val staged = File(file.path + ".staged")
-                staged.writeText(describe(properties, capabilities))
-                if (!staged.renameTo(file)) throw IOException("Could not replace $file")
-            } catch (e: IOException) {
-                Log.w(TAG, "Could not publish the network link", e)
-            }
+            writeLink(properties, capabilities)
             writeNetworkState(properties, capabilities)
             writeResolver(properties)
+        }
+    }
+
+    private fun writeLink(properties: LinkProperties?, capabilities: NetworkCapabilities?) {
+        val file = File(rootDir, LINK_FILE)
+        try {
+            GuestNameService.directoryIn(rootDir, "etc")
+            replace(file, describe(properties, capabilities))
+        } catch (e: IOException) {
+            Log.w(TAG, "Could not publish the network link", e)
         }
     }
 
@@ -241,59 +265,29 @@ class LinuxNetworkLinkComponent(
         }
         try {
             val file = File(rootDir, "etc/droiddeck-network.json")
-            val staged = File(file.path + ".staged")
-            staged.writeText(state.toString())
-            if (!staged.renameTo(file)) throw IOException("Could not replace network state")
+            replace(file, state.toString())
         } catch (e: IOException) {
             Log.w(TAG, "Could not publish the network state", e)
         }
     }
 
-    private fun localDnsServers(): Pair<List<String>, List<String>> {
-        val active = connectivity.activeNetwork?.let { connectivity.getNetworkCapabilities(it) }
-        if (active?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) return Pair(emptyList(), emptyList())
-        val servers = LinkedHashSet<String>()
-        val gateways = LinkedHashSet<String>()
-        for (network in connectivity.allNetworks) {
-            val capabilities = connectivity.getNetworkCapabilities(network) ?: continue
-            if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
-            if (!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
-                !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) continue
-            val link = connectivity.getLinkProperties(network) ?: continue
-            for (address in link.dnsServers) {
-                if (address.isLinkLocalAddress || address.isLoopbackAddress || address.isAnyLocalAddress) continue
-                address.hostAddress?.substringBefore('%')?.let { servers.add(it) }
-            }
-            link.routes.firstOrNull {
-                it.isDefaultRoute && (it.gateway as? Inet4Address)?.let { g -> !g.isLoopbackAddress && !g.isAnyLocalAddress } == true
-            }?.gateway?.hostAddress?.substringBefore('%')?.let { gateways.add(it) }
-        }
-        val order = compareBy<String>({ if (it.contains(':')) 1 else 0 })
-        return Pair(servers.sortedWith(order), gateways.sortedWith(order))
-    }
-
-    private fun writeResolver(properties: LinkProperties?) {
-        val own = properties?.dnsServers.orEmpty()
-            .filter { !it.isLinkLocalAddress && !it.isLoopbackAddress && !it.isAnyLocalAddress }
-            .sortedBy { if (it is Inet4Address) 0 else 1 }
-            .mapNotNull { it.hostAddress?.substringBefore('%') }
-        val (discovered, gateways) = localDnsServers()
-        val servers = (own + discovered + listOf("8.8.8.8", "1.1.1.1", "2001:4860:4860::8888") + gateways).distinct().take(6)
-        val text = buildString {
-            append("# Written by the app from the device's active network; edits are overwritten.\n")
-            for (server in servers) append("nameserver $server\n")
-            append("options timeout:2 attempts:2\n")
-        }
+    internal fun writeResolver(properties: LinkProperties?) {
         try {
             val etc = File(rootDir, "etc")
-            val staged = File(etc, "resolv.conf.staged")
-            staged.writeText(text)
-            if (!staged.renameTo(File(etc, "resolv.conf"))) throw IOException("Could not replace resolv.conf")
-            val hosts = File(etc, "hosts")
-            if (!hosts.isFile || !hosts.readText().contains("localhost")) {
-                hosts.writeText("127.0.0.1 localhost\n::1 localhost\n")
+            // glibc's host lookup uses the Android-backed UNIX socket. Raw DNS clients must not
+            // silently fall back to a public resolver if they cannot use that service.
+            replace(File(etc, "resolv.conf"), GUEST_RESOLVER)
+            // Flatpak's existing host monitor copy can predate the Android resolver migration.
+            val flatpakResolver = File(rootDir, "run/host/monitor/resolv.conf")
+            try {
+                if (flatpakResolver.isFile) replace(flatpakResolver, GUEST_RESOLVER)
+            } catch (e: IOException) {
+                Log.w(TAG, "Could not refresh the Flatpak resolver copy", e)
             }
-            Log.i(TAG, "resolver: " + servers.joinToString(" "))
+            val hosts = File(etc, "hosts")
+            val existing = if (hosts.isFile) hosts.readText() else null
+            val wanted = hostsText(existing, SessionPrefs.guestHostname(appContext), ownAddresses(properties))
+            if (wanted != existing) replace(hosts, wanted)
         } catch (e: IOException) {
             Log.w(TAG, "Could not write the resolver", e)
         }
@@ -324,6 +318,78 @@ class LinuxNetworkLinkComponent(
         seededMac { Settings.Secure.getString(appContext.contentResolver, Settings.Secure.ANDROID_ID) }
 
     companion object {
+        /**
+         * Writes [text] to [file] through a staged copy. The copy is synced before the rename, or a
+         * crash or power cut can keep the rename and lose the data, leaving a file of NUL bytes.
+         */
+        internal fun replace(file: File, text: String) {
+            synchronized(WRITES) {
+                if (runCatching { file.isFile && file.readText() == text }.getOrDefault(false)) return
+                val staged = File(file.path + ".staged")
+                Files.deleteIfExists(staged.toPath())
+                FileChannel.open(staged.toPath(), StandardOpenOption.WRITE, StandardOpenOption.CREATE_NEW).use { out ->
+                    val bytes = ByteBuffer.wrap(text.toByteArray())
+                    while (bytes.hasRemaining()) out.write(bytes)
+                    out.force(true)
+                }
+                if (!staged.renameTo(file)) throw IOException("Could not replace $file")
+            }
+        }
+
+        private val WRITES = Any()
+        internal const val GUEST_RESOLVER = "# Host lookups use Android DNS; edits are overwritten.\n" +
+            "nameserver 127.0.0.1\noptions timeout:1 attempts:1\n"
+
+        private const val HOSTS_BLOCK_START = "# DroidDeck: Unity telemetry is refused (start)"
+        private const val HOSTS_BLOCK_END = "# DroidDeck: Unity telemetry is refused (end)"
+
+        // Unity 5's player seeds its bundled OpenSSL before its first HTTPS request, and that code jumps
+        // to a bad address under FEX (Windlands, 428370). Refusing these telemetry hosts makes the request
+        // fail before TLS starts; the games run without them.
+        internal val UNITY_TELEMETRY_HOSTS = listOf(
+            "config.uca.cloud.unity3d.com", "api.uca.cloud.unity3d.com", "cdp.cloud.unity3d.com",
+            "stats.unity3d.com", "perf-events.cloud.unity3d.com",
+        )
+
+        private const val OWN_NAME_NOTE = "# DroidDeck: this device"
+
+        /** What the session's own name stands for, as nss-myhostname answers it on a desktop. */
+        internal fun ownAddresses(properties: LinkProperties?): List<String> =
+            properties?.linkAddresses.orEmpty().map { it.address }
+                .filter { !it.isLoopbackAddress && !it.isLinkLocalAddress && !it.isAnyLocalAddress }
+                .sortedBy { it is Inet6Address }
+                .mapNotNull { it.hostAddress?.substringBefore('%') }
+                .ifEmpty { listOf("127.0.0.1") }
+
+        internal fun hostsText(existing: String?, ownName: String = "", ownAddresses: List<String> = emptyList()): String {
+            val kept = mutableListOf<String>()
+            var block: MutableList<String>? = null
+            for (line in existing.orEmpty().lines()) {
+                when {
+                    line == HOSTS_BLOCK_START -> {
+                        block?.let(kept::addAll)
+                        block = mutableListOf()
+                    }
+                    line == HOSTS_BLOCK_END -> block = null
+                    block != null -> block!!.add(line)
+                    else -> kept.add(line)
+                }
+            }
+            block?.let(kept::addAll)
+            kept.removeAll { it.isBlank() || it.endsWith(OWN_NAME_NOTE) }
+            val named = ownName.isEmpty() || ownName.equals("localhost", ignoreCase = true) || kept.any { line ->
+                line.substringBefore('#').split(' ', '\t').drop(1).any { it.equals(ownName, ignoreCase = true) }
+            }
+            return buildString {
+                if (kept.none { it.substringBefore('#').contains("localhost") }) append("127.0.0.1 localhost\n::1 localhost\n")
+                kept.forEach { append(it).append('\n') }
+                if (!named) ownAddresses.forEach { append("$it $ownName $OWN_NAME_NOTE\n") }
+                append(HOSTS_BLOCK_START).append('\n')
+                append("0.0.0.0 ").append(UNITY_TELEMETRY_HOSTS.joinToString(" ")).append('\n')
+                append(HOSTS_BLOCK_END).append('\n')
+            }
+        }
+
         internal fun gateways(properties: LinkProperties?, capabilities: NetworkCapabilities?): List<InetAddress> =
             listOf(Inet4Address::class.java, Inet6Address::class.java).mapNotNull { family ->
                 properties?.routes.orEmpty()

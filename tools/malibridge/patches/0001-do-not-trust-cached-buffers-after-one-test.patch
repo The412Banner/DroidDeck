@@ -1,0 +1,53 @@
+diff --git a/server/server_memory.c b/server/server_memory.c
+index 9c4b259..cad6c98 100644
+--- a/server/server_memory.c
++++ b/server/server_memory.c
+@@ -2758,6 +2758,7 @@ typedef struct {
+     int pvr;         /* PowerVR's driver (driverID, else vendor 0x1010): the repeated no-flush passes; every other driver keeps one */
+     uint32_t salt;   /* the test patterns' salt: another for each repeated no-flush pass (a stale cache line of the pass
+                       * before holds the same pattern otherwise); 0 for the flushed pass and the first */
++    int no_luck;     /* CPU-cached AHBs are tested: no "coherent in practice" (the AHB passes in the strategy loop) */
+ } selftest;
+ 
+ /* Buffer usages the probes try: what apps make (all in one, vertex/index, indirect, uniform,
+@@ -2897,7 +2898,7 @@ static int type_coherent(const selftest *st, uint32_t type)
+ 
+ static int test_type(selftest *st, uint32_t s, uint32_t type)
+ {
+-    if (!type_coherent(st, type) && !vkb_srv_env_global("VKBRIDGE_SELFTEST_NOFLUSH")) {
++    if (!type_coherent(st, type) && !st->no_luck && !vkb_srv_env_global("VKBRIDGE_SELFTEST_NOFLUSH")) {
+         /* the repeated passes on PowerVR (the 16 KB-page Pixels the claim was doubted on); every other driver keeps test49's one pass
+          * (a Mali's "coherent in practice" types stay so: the same memory path and no longer self-test) */
+         const int want = !st->pvr ? 1 : (st->mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? NOFLUSH_PASSES_CACHED : NOFLUSH_PASSES;
+@@ -3548,7 +3549,12 @@ void vkb_mem_selftest(vkb_pd_knowledge *k, VkInstance inst, const vkb_dispatch *
+         uint32_t dl = probe_dl_types(&st, k->info.image_types, strategy_handle_type(s), 1);
+         st.more_usages = dl != 0;
+         if (s == VKB_MEM_DMAHEAP) log_dmaheap_fd_types(&st);
+-        for (int pass = 0; pass < 2; pass++) {
++        /* AHBs: cached pages, then uncached ones, then cached ones as a last resort. Cached pages in a type the driver
++         * does not call coherent can pass one no-flush test by luck, when the lines were evicted in time (Mali-G52
++         * r27p0: stale lines in gamescope's colour tables then broke the whole picture), so the first pass takes only
++         * the driver's word. */
++        for (int pass = 0; pass < 3; pass++) {
++            st.no_luck = pass == 0 && s == VKB_MEM_AHB && !ahb_uncached();
+             for (uint32_t t = 0; t < st.mp.memoryTypeCount; t++) {
+                 if (!(st.mp.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) continue;
+                 if (st.mp.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_PROTECTED_BIT) continue;
+@@ -3557,12 +3563,13 @@ void vkb_mem_selftest(vkb_pd_knowledge *k, VkInstance inst, const vkb_dispatch *
+                 if (res == 1) coherent |= 1u << t;
+             }
+             /* AHBs again with uncached pages, which the driver may take into a coherent type */
+-            if (coherent || s != VKB_MEM_AHB || ahb_uncached()) break;
+-            VKB_INFO("ahb: no coherent type takes a cached AHB; trying again with uncached pages (CPU usage rarely)");
+-            ahb_rarely = 1;
++            if (coherent || s != VKB_MEM_AHB || pass == 2 || vkb_srv_env_global("VKBRIDGE_AHB_RARELY")) break;
++            ahb_rarely = pass == 0;
++            VKB_INFO("ahb: no coherent type takes %s", pass == 0 ? "a cached AHB; trying again with uncached pages (CPU usage rarely)"
++                                                                 : "an uncached AHB either; cached pages again, tested without flushes");
+             shareable = 0;
+         }
+-        if (s == VKB_MEM_AHB && !coherent && ahb_rarely && !vkb_srv_env_global("VKBRIDGE_AHB_RARELY")) ahb_rarely = 0; /* no better: as before */
++        st.no_luck = 0;
+         if (coherent) {
+             k->info.strategy = s;
+             k->info.buffer_handle_types = strategy_handle_type(s);

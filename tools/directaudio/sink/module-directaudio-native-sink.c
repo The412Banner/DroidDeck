@@ -33,6 +33,7 @@
 #include <pulsecore/thread-mq.h>
 #include <pulsecore/thread.h>
 
+#include "../da_output_path.h"
 #include "da_relay_proto.h"
 
 PA_MODULE_AUTHOR("The412Banner");
@@ -65,6 +66,7 @@ PA_MODULE_USAGE(
 #define DA_RING_CAP_MS_LOCAL  250
 #define DA_FREEZE_GAP_NS      500000000ull
 #define DA_CB_STALL_NS        1000000000ull
+#define DA_HOST_RESTART_STALLS 3
 #define DA_DECAY_QUIET_NS     10000000000ull
 #define DA_DECAY_PUNISH_NS    5000000000ull
 #define DA_DECAY_MAX_BACKOFF  32
@@ -106,6 +108,9 @@ struct userdata {
     uint64_t last_cb_ns, last_xrun_ns, last_decay_ns, wd_last_tick_ns;
     int32_t base_buf_frames, decay_floor;
     unsigned int decay_backoff, cb_count, wd_last_cb;
+    uint64_t stall_state, cb_seen_ns, cb_streak_ns;
+    uint32_t cb_frames;
+    struct da_pace pace;
     int reopen_running, reopen_redo;
     int consuming, primed, starved;
     int suspended;
@@ -154,6 +159,19 @@ static void limit(float *p, uint32_t samples) {
     }
 }
 
+static void record_callback(struct userdata *u) {
+    uint64_t now = now_ns(), state;
+    int playing;
+
+    if (!u->cb_seen_ns || now - u->cb_seen_ns > DA_FREEZE_GAP_NS) u->cb_streak_ns = now;
+    u->cb_seen_ns = now;
+    playing = now - u->cb_streak_ns >= DA_CB_STALL_NS;
+
+    state = __atomic_load_n(&u->stall_state, __ATOMIC_SEQ_CST);
+    while (!__atomic_compare_exchange_n(&u->stall_state, &state,
+            (((state >> 32) + 1) << 32) | (playing ? 0 : (uint32_t) state), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
+}
+
 static aaudio_data_callback_result_t out_cb(AAudioStream *aq, void *user, void *audioData, int32_t numFrames) {
     struct userdata *u = user;
     struct da_ring *r = u->ring;
@@ -169,6 +187,9 @@ static aaudio_data_callback_result_t out_cb(AAudioStream *aq, void *user, void *
         memset(out, 0, (size_t) frames * DA_RING_CHANNELS * sizeof(float));
         return AAUDIO_CALLBACK_RESULT_CONTINUE;
     }
+
+    record_callback(u);
+    __atomic_add_fetch(&u->cb_frames, frames, __ATOMIC_RELAXED);
 
     ridx = __atomic_load_n(&r->ridx, __ATOMIC_ACQUIRE);
     avail = __atomic_load_n(&r->widx, __ATOMIC_ACQUIRE) - ridx;
@@ -299,7 +320,8 @@ static aaudio_result_t open_output(struct userdata *u, AAudioStream **out) {
     AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
     AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
     AAudioStreamBuilder_setPerformanceMode(builder, u->perf);
-    AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_GAME);
+    if (__builtin_available(android 28, *))
+        AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_GAME);
     AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
     AAudioStreamBuilder_setChannelCount(builder, DA_RING_CHANNELS);
     AAudioStreamBuilder_setSampleRate(builder, DA_RING_RATE);
@@ -309,7 +331,11 @@ static aaudio_result_t open_output(struct userdata *u, AAudioStream **out) {
 
     res = AAudioStreamBuilder_openStream(builder, &aq);
     AAudioStreamBuilder_delete(builder);
-    if (res != AAUDIO_OK || !aq) return res != AAUDIO_OK ? res : AAUDIO_ERROR_INTERNAL;
+    if (res != AAUDIO_OK || !aq) {
+        if (res == AAUDIO_OK) res = AAUDIO_ERROR_INTERNAL;
+        pa_log("directaudio-native-sink: opening stream failed: %s (%d)", AAudio_convertResultToText(res), res);
+        return res;
+    }
 
     capf = AAudioStream_getBufferCapacityInFrames(aq);
     burst = AAudioStream_getFramesPerBurst(aq);
@@ -350,7 +376,11 @@ static aaudio_result_t open_output(struct userdata *u, AAudioStream **out) {
            capf, AAudioStream_getPerformanceMode(aq), u->perf, (int) u->ring->target_frames);
 
     res = AAudioStream_requestStart(aq);
-    if (res != AAUDIO_OK) { AAudioStream_close(aq); return res; }
+    if (res != AAUDIO_OK) {
+        pa_log("directaudio-native-sink: starting new stream failed: %s (%d)", AAudio_convertResultToText(res), res);
+        AAudioStream_close(aq);
+        return res;
+    }
 
     __atomic_store_n(&u->last_cb_ns, now_ns(), __ATOMIC_SEQ_CST);
     u->wd_last_tick_ns = 0;
@@ -409,28 +439,56 @@ static void request_reopen(struct userdata *u, const char *why) {
     }
 }
 
+static int leave_mmap(struct userdata *u) {
+    int left;
+
+    pthread_mutex_lock(&u->lock);
+    left = da_leave_mmap(u->aq);
+    pthread_mutex_unlock(&u->lock);
+    if (left) pa_log("directaudio-native-sink: leaving Android's shared memory output for its regular low-latency output");
+    return left;
+}
+
 static void watchdog(struct userdata *u) {
     uint64_t now = now_ns(), last_cb, prev_tick;
     unsigned int cb;
+    uint32_t frames;
+    uint64_t stalled;
 
     if (!u->watchdog_on) return;
     if (!__atomic_load_n(&u->aq, __ATOMIC_SEQ_CST)) return;
 
+    stalled = __atomic_load_n(&u->stall_state, __ATOMIC_SEQ_CST);
     prev_tick = u->wd_last_tick_ns;
     u->wd_last_tick_ns = now;
     cb = __atomic_load_n(&u->cb_count, __ATOMIC_SEQ_CST);
+    frames = __atomic_load_n(&u->cb_frames, __ATOMIC_RELAXED);
 
     if (!prev_tick || now - prev_tick > 2 * DA_FREEZE_GAP_NS + 1000000000ull) {
         u->wd_last_cb = cb;
+        da_pace_restart(&u->pace, frames, now);
         __atomic_store_n(&u->last_cb_ns, now, __ATOMIC_SEQ_CST);
         return;
     }
-    if (cb != u->wd_last_cb) { u->wd_last_cb = cb; return; }
+    if (cb != u->wd_last_cb) {
+        u->wd_last_cb = cb;
+        if (da_pace_too_slow(&u->pace, frames, DA_RING_RATE, now) && leave_mmap(u))
+            request_reopen(u, "output far behind real time");
+        return;
+    }
 
     last_cb = __atomic_load_n(&u->last_cb_ns, __ATOMIC_SEQ_CST);
     if (!last_cb || now - last_cb < DA_CB_STALL_NS) return;
 
     __atomic_store_n(&u->last_cb_ns, now, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&u->cb_count, __ATOMIC_SEQ_CST) != cb) return;
+    if (!__atomic_compare_exchange_n(&u->stall_state, &stalled, stalled + 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return;
+    if ((uint32_t) (stalled + 1) >= DA_HOST_RESTART_STALLS) {
+        pa_log("directaudio-native-sink: no data callback after %u stream recoveries; restarting the audio host", (unsigned int) (stalled + 1));
+        _exit(EXIT_FAILURE);
+        return;
+    }
+    leave_mmap(u);
     request_reopen(u, "data callback stalled");
 }
 
@@ -552,7 +610,11 @@ static int sink_set_state_in_io_thread_cb(pa_sink *s, pa_sink_state_t new_state,
     if (new_state == PA_SINK_SUSPENDED && !u->suspended) {
         pthread_mutex_lock(&u->lock);
         __atomic_store_n(&u->suspended, 1, __ATOMIC_SEQ_CST);
-        if (u->aq) AAudioStream_requestStop(u->aq);
+        if (u->aq) {
+            res = AAudioStream_requestStop(u->aq);
+            if (res != AAUDIO_OK)
+                pa_log("directaudio-native-sink: suspending stream failed: %s (%d)", AAudio_convertResultToText(res), res);
+        }
         pthread_mutex_unlock(&u->lock);
         pa_rtpoll_set_timer_disabled(u->rtpoll);
         pa_log("directaudio-native-sink: suspended; output stopped");
@@ -562,7 +624,13 @@ static int sink_set_state_in_io_thread_cb(pa_sink *s, pa_sink_state_t new_state,
         u->primed = 0;
         __atomic_store_n(&u->last_cb_ns, now_ns(), __ATOMIC_SEQ_CST);
         u->wd_last_tick_ns = 0;
-        if (u->aq) res = AAudioStream_requestStart(u->aq);
+        if (u->aq) {
+            aaudio_stream_state_t from = AAudioStream_getState(u->aq);
+            res = AAudioStream_requestStart(u->aq);
+            if (res != AAUDIO_OK)
+                pa_log("directaudio-native-sink: resuming stream from state %d failed: %s (%d)",
+                       from, AAudio_convertResultToText(res), res);
+        }
         pthread_mutex_unlock(&u->lock);
         if (res != AAUDIO_OK || !u->aq) request_reopen(u, "resume");
         pa_rtpoll_set_timer_relative(u->rtpoll, 0);

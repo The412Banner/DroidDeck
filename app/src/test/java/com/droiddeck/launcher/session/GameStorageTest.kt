@@ -68,6 +68,60 @@ class GameStorageTest {
         assertEquals("USB drive", GameStorage.effective(app)?.label)
     }
 
+    private fun volume(name: String): Pair<File, GameStorage.Option> {
+        val root = tmp.newFolder(name)
+        return root to GameStorage.Option(name, File(root, "Android/data/com.droiddeck.launcher/files/steam").path)
+    }
+
+    @Test fun automaticKeepsAnAddedLibraryOnItsOwnMountWhenTheCardIsRemoved() {
+        val (_, card) = volume("card")
+        val (usbRoot, usb) = volume("usb")
+        assertEquals(card, GameStorage.automatic(listOf(card, usb), listOf(usbRoot)))
+        assertNull(GameStorage.automatic(listOf(usb), listOf(usbRoot)))
+    }
+
+    @Test fun automaticSkipsTheDriveOfAnAddedLibraryWhateverTheOrder() {
+        val (_, card) = volume("card")
+        val (usbRoot, usb) = volume("usb")
+        assertEquals(card, GameStorage.automatic(listOf(usb, card), listOf(usbRoot)))
+        assertEquals(card, GameStorage.automatic(listOf(usb, card), listOf(File(usb.path))))
+    }
+
+    @Test fun automaticStillPicksTheFirstDriveBesideUnrelatedLibraries() {
+        val (_, card) = volume("card")
+        val (usbRoot, usb) = volume("usb")
+        assertEquals(card, GameStorage.automatic(listOf(card, usb), emptyList()))
+        assertEquals(usb, GameStorage.automatic(listOf(usb), listOf(tmp.newFolder("internal"))))
+        assertEquals(usb, GameStorage.automatic(listOf(usb), listOf(File(usbRoot, "Games"))))
+        assertNull(GameStorage.automatic(emptyList(), listOf(usbRoot)))
+    }
+
+    @Test fun automaticKeepsAnOverlappingLibraryThatAlreadyHoldsGames() {
+        val (usbRoot, usb) = volume("usb")
+        File(usb.path, "steamapps").mkdirs()
+        File(usb.path, "steamapps/appmanifest_220.acf").writeText("x")
+        assertEquals(usb, GameStorage.automatic(listOf(usb), listOf(usbRoot)))
+    }
+
+    @Test fun automaticKeepsAnOverlappingLibraryThatHoldsOnlyX64Games() {
+        val (usbRoot, usb) = volume("usb")
+        val steamapps = File(usb.path, "${GameStorage.X64_CARD_DIR}/steamapps").apply { mkdirs() }
+        assertNull(GameStorage.automatic(listOf(usb), listOf(usbRoot)))
+        File(steamapps, "appmanifest_220.acf").writeText("x")
+        assertEquals(usb, GameStorage.automatic(listOf(usb), listOf(usbRoot)))
+    }
+
+    @Test fun automaticKeepsMountingItsOwnFolderWithGamesWhenThatFolderWasAlsoAdded() {
+        val (_, card) = volume("card")
+        val (_, usb) = volume("usb")
+        val added = listOf(File(usb.path))
+        assertNull(GameStorage.automatic(listOf(usb), added))
+        File(usb.path, "steamapps").mkdirs()
+        File(usb.path, "steamapps/appmanifest_220.acf").writeText("x")
+        assertEquals(usb, GameStorage.automatic(listOf(usb), added))
+        assertEquals(card, GameStorage.automatic(listOf(card, usb), added))
+    }
+
     @Test fun missingSubfolderIsAttachedWhenItsVolumeIsMounted() {
         val path = File(tmp.newFolder("mounted-volume"), "missing/steam")
         assertTrue(GameStorage.attached(path, Environment.MEDIA_MOUNTED, externalStoragePath = true))
@@ -112,5 +166,32 @@ class GameStorageTest {
         assertTrue(GameStorage.disconnected(app))
         SessionPrefs.setGameStorage(app, tmp.newFolder("plugged").path, "USB drive")
         assertFalse(GameStorage.disconnected(app))
+    }
+
+    @Test fun aRawCardPathTheProcessCannotUseFallsBackToItsStoragePath() {
+        val usable = setOf("/storage/A042-9B16/Games")
+        assertEquals("/storage/A042-9B16/Games", GameStorage.reachable("/mnt/media_rw/A042-9B16/Games") { it.path in usable })
+    }
+
+    @Test fun aUsableRawPathAndOtherPathsAreKept() {
+        assertEquals("/mnt/media_rw/A042-9B16/Games", GameStorage.reachable("/mnt/media_rw/A042-9B16/Games") { true })
+        assertEquals("/mnt/media_rw/0000-0000/Games", GameStorage.reachable("/mnt/media_rw/0000-0000/Games") { false })
+        assertEquals("/storage/A042-9B16/Games", GameStorage.reachable("/storage/A042-9B16/Games") { false })
+        val folder = tmp.newFolder("library").path
+        assertEquals(folder, GameStorage.reachable(folder) { false })
+    }
+
+    @Test fun onlyAVfatMountCountsAsFat32() {
+        val mounts = """
+            /dev/fuse /storage/emulated fuse rw 0 0
+            /dev/block/vold/public:179,65 /mnt/media_rw/8C5A-1F23 vfat rw 0 0
+            /dev/block/vold/public:8,1 /mnt/media_rw/1111-2222 exfat rw 0 0
+            /dev/fuse /storage/8C5A-1F23 fuse rw 0 0
+        """.trimIndent()
+        assertTrue(GameStorage.isFat32("/storage/8C5A-1F23/Android/data/com.droiddeck.launcher/files/steam", mounts))
+        assertTrue(GameStorage.isFat32("/mnt/media_rw/8C5A-1F23/Games", mounts))
+        assertFalse(GameStorage.isFat32("/storage/1111-2222/Android/data/com.droiddeck.launcher/files/steam", mounts))
+        assertFalse(GameStorage.isFat32("/storage/emulated/0/Android/data/com.droiddeck.launcher/files/steam", mounts))
+        assertFalse(GameStorage.isFat32("/storage/8C5A-1F230/Games", mounts))
     }
 }

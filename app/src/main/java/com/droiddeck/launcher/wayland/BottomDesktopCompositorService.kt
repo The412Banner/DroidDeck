@@ -31,7 +31,7 @@ class BottomDesktopCompositorService : Service() {
                 MSG_RESIZE -> resize(msg.arg1, msg.arg2)
                 MSG_TOUCH -> WaylandCompositor.nativeSendTouch(msg.arg1 and 0xff, msg.arg1 shr 8,
                     msg.arg2 ushr 16, msg.arg2 and 0xffff)
-                MSG_KEY -> WaylandCompositor.nativeSendKey(msg.arg1, msg.arg2)
+                MSG_KEY -> WaylandCompositor.nativeSendKeyOrdered(msg.arg1, msg.arg2)
                 MSG_POINTER -> WaylandCompositor.nativeSendPointer(1, msg.arg1, msg.arg2)
                 MSG_SCENE -> WaylandCompositor.nativeSendSceneInput(msg.arg1, msg.arg2, msg.peekData()?.getInt(KEY_B) ?: 0)
                 MSG_CURSOR -> if (CompositorHost.isStarted) WaylandCompositor.nativeSetCursorComposite(msg.arg1 != 0)
@@ -66,13 +66,13 @@ class BottomDesktopCompositorService : Service() {
         val runtimeDir = File(data.getString(KEY_RUNTIME_DIR) ?: return).apply { mkdirs() }
         val width = data.getInt(KEY_WIDTH)
         val height = data.getInt(KEY_HEIGHT)
+        data.getString(KEY_LOG)?.let { path ->
+            WaylandCompositor.setSessionLogFile(File(path))
+            runCatching { android.system.Os.setenv("DD_WAYLAND_LOG", path, true) }
+                .onFailure { Log.w(TAG, "could not point the compositor's log at $path", it) }
+        }
         if (!CompositorHost.isStarted) {
             FileUtils.copyAsset(this, "wayland/keymap.xkb", File(runtimeDir, "keymap.xkb"))
-            data.getString(KEY_LOG)?.let { path ->
-                WaylandCompositor.setSessionLogFile(File(path))
-                runCatching { android.system.Os.setenv("BL_WAYLAND_LOG", path, true) }
-                    .onFailure { Log.w(TAG, "could not point the compositor's log at $path", it) }
-            }
             WaylandCompositor.setFirstFrameListener { reply(MSG_FIRST_FRAME) }
             WaylandCompositor.nativeSetScaleMode(SCALE_FIT, ALIGN_CENTER)
         }

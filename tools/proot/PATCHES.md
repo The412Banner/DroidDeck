@@ -3,8 +3,8 @@
 Built by `tools/proot/build.sh` with the NDK on top of termux/proot `4dba3afb` (Termux's
 5.1.107-70 package, the proot the Linux runtime ships at `opt/android-host/proot`; every
 `file.c:line` site in that binary matches this commit). talloc is linked in statically from
-Samba's release tarball, so the apk carries one self-contained `libproot.so` plus
-`libproot-loader.so`, and `LinuxRuntime` prefers them over the runtime's copy.
+Samba's release tarball, so the proot add-on pack carries one self-contained `libproot.so`, which
+Android's linker runs from app data, and the apk carries `libproot-loader.so`, which proot execs.
 
 Ported from WinNative (`feature/proot-enhancements`, e7af0f24):
 
@@ -99,8 +99,14 @@ Added by DroidDeck:
   `get_robust_list`. proot still answers the first with `ENOSYS` but keeps the head each thread
   offered (cleared on `execve`, none in a new task), and answers the second for the calling thread
   with it. SteamVR's `vrclient.so` asks for the head through libc's `syscall()`, which
-  `libblsession.so`'s robust.c never sees: `libopenvr_api.so` opens it `RTLD_DEEPBIND`. Steam
+  `libddsession.so`'s robust.c never sees: `libopenvr_api.so` opens it `RTLD_DEEPBIND`. Steam
   aborted on "futex robust_list not initialized by pthreads" as soon as SteamVR was registered.
+
+- `0029-proc-pid-root-guest.patch` - `/proc/<pid>/root` of a tracee resolved to the rootfs's host
+  path, which does not exist inside the guest, so opening it failed with `ENOENT`. It now reads
+  as `/`, like `exe` and `cwd` read as guest paths. xdg-desktop-portal opens it for every caller to
+  tell sandboxed apps from host ones, so every portal request failed with "Unable to open
+  /proc/<pid>/root", Sunshine's screen capture included.
 
 Prototype (inert unless `PROOT_FASTPATH` is set; see `docs/development/proot-performance.md`):
 
@@ -162,9 +168,26 @@ Prototype (inert unless `PROOT_FASTPATH` is set; see `docs/development/proot-per
   `ENOSYS`, because its arguments are host paths; the fast path then stops for that process and
   repeats the call through a plain `svc`, which the guest's filter traps with the guest path.
   `bench/guest-trap.c` installs a tagged `openat` trap and checks its handler answers the call.
+  The kernel and filesystems also return `ENOSYS` themselves: Android's FUSE daemon has no
+  `symlink`, so `symlinkat` on a storage card fails with it. The fast path therefore asks again
+  with the same call number and invalid arguments. A trap answers `ENOSYS` again and the fast path
+  stops for the process; any other error means the call reached the kernel, so only that one call
+  is repeated through a plain `svc` and the fast path stays on.
 
 Old kernel fixes:
 
+- `0028-fchdir-open-directory.patch` - `fchdir` resolved the directory again from its guest path,
+  one `lstat` per path component, then an `lstat` and an `O_PATH` open of the result. The
+  descriptor is already open, so `/proc/<pid>/fd/<n>` gives its host path and one `stat` through
+  that link confirms it is a live directory. The guest path it maps to is checked to map back to
+  the same host path, and the parent of the binding it falls under is checked to still resolve
+  to itself, so the cwd PRoot records is the one the old walk produced; a deleted directory, a
+  path outside the guest, a binding whose ancestor became a symlink, or anything else that does
+  not round-trip takes the old walk. Listing a directory in Wine does `fchdir` there and back: on a memory card behind
+  Android's FUSE daemon the old walk cost about 4 ms per call in the single tracer thread, 8.4 s
+  of an 8.8 s tracer total across one program start, and is now under 0.1 ms.
+  `bench/fchdir.py [directory...]` checks the cwd after `fchdir` to plain, bound, symlinked,
+  renamed and deleted directories and prints the per-call cost.
 - `0015-lost-fork-events.patch` - works around a problem reported on Xiaomi's msm 4.14 kernel:
   the kernel sometimes reports a new process or thread but gives its ID as zero. Without that ID,
   PRoot cannot finish setting it up, which can leave the session stuck. The patch searches `/proc`
@@ -173,6 +196,15 @@ Old kernel fixes:
   by the kernel instead. The original clone flags are preserved. When the kernel supplies a valid
   ID in the notification, normal setup is unchanged. No timers or background polling are added.
   Completely missing notifications and ambiguous matches for separate processes are not recovered.
+
+- `0030-guest-dns-port.patch` - a static program (one built with musl, for example) reads
+  `/etc/resolv.conf`, finds `127.0.0.1` and sends its own DNS packets to port 53, where an app
+  cannot listen. With `PROOT_DNS_PORT` set to the port number of the app's DNS server (a number,
+  not a file), PRoot sends `127.0.0.1` and `::1` port 53 traffic (`connect`, `sendto`, `sendmsg`) to that port and
+  shows replies from it (`recvfrom`, `recvmsg`) as coming from port 53. Redirects are kept per
+  socket, so a socket that only asks the server's own port sees that port. Records of closed sockets
+  are dropped once enough of them collect. Without the variable no
+  extra syscall is traced. `guest_dns_port.h` is copied into the source tree by `build.sh`.
 
 Development diagnostics:
 

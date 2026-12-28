@@ -1,14 +1,29 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 /usr/local/bin/droiddeck-helper
+import importlib
 import importlib.machinery
 import importlib.util
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 import threading
-import uuid
+import time
+import types
 
+
+class DeferredAsyncio(types.ModuleType):
+    """PyGObject imports asyncio, and OpenSSL with it (6 MB), for coroutines that nothing here uses. These are the two
+    names its C module takes at its start; any other name loads the real module."""
+    InvalidStateError = type("InvalidStateError", (Exception,), {})
+    _get_running_loop = staticmethod(lambda: None)
+
+    def __getattr__(self, name):
+        if sys.modules.get("asyncio") is self:
+            del sys.modules["asyncio"]
+        return getattr(importlib.import_module("asyncio"), name)
+
+
+sys.modules.setdefault("asyncio", DeferredAsyncio("asyncio"))
 import gi
 
 gi.require_version("Gio", "2.0")
@@ -20,8 +35,15 @@ INTERFACE = NAME + ".Manager"
 UPOWER = "org.freedesktop.UPower"
 UPOWER_ROOT = "/org/freedesktop/UPower"
 NATIVE_PREPARE_MS = 1500
+STEAM_PREPARE_WAIT = 1.95
+STEAM_PREPARE_START_MS = 850
+STEAM_WAKE_WAIT = 1.25
+STEAM_WAKE_RETRY_DELAYS = (0, 0.2, 0.5)
 AGENT = Path(__file__).resolve().with_name("droiddeck-agent")
 ASLEEP_WAIT = 6
+ASLEEP_RETRY_DELAYS = (0, 1, 3)
+PAGES_HELD = Path("/tmp/.dd-zram.asleep")
+PAGES_HELD_POLL = 0.5
 INHIBIT_WAIT = 12
 RELEASE_RETRIES = 8
 INTROSPECTION = """
@@ -55,6 +77,15 @@ class LoginManager:
         self.native_ready = self.directory / "steam-native-ready"
         self.pending = None
         self.pending_idle = False
+        self.native_preparation = None
+        self.native_signaled = False
+        self.native_order = None
+        self.native_wake_work = None
+        self.asking_steam = False
+        self.answer_missed = False
+        self.asked_client = None
+        self.asked_sleeps = 0
+        self.sleeps = 0
         self.waiting = set()
         self.timeout = None
         self.preparation = None
@@ -75,6 +106,7 @@ class LoginManager:
         return None
 
     def notify(self, sleeping):
+        self.sleeps += sleeping
         self.bus.emit_signal(None, ROOT, INTERFACE, "PrepareForSleep", GLib.Variant("(b)", (sleeping,)))
         self.bus.emit_signal(None, ROOT, "org.freedesktop.DBus.Properties", "PropertiesChanged",
                              GLib.Variant("(sa{sv}as)", (INTERFACE, {
@@ -90,7 +122,8 @@ class LoginManager:
             if self.pending:
                 reply.return_dbus_error(NAME + ".OperationInProgress", "The session is already pausing")
                 return
-            self.pending = uuid.uuid4().hex
+            self.cancel_native_wake()
+            self.pending = os.urandom(16).hex()
             self.pending_idle = False
             self.notify(True)
             reply.return_value(None)
@@ -133,19 +166,42 @@ class LoginManager:
             return
         self.pending = token
         self.pending_idle = words[1:] == ["idle"]
+        # Idle requests never take ownership of Steam preparation. Preserve any
+        # earlier wake delivery so an in-flight prepare cannot outlive its wake.
+        if not self.pending_idle:
+            self.cancel_native_wake()
         self.waiting = {"hold"} if self.pending_idle else {"hold", "prepare"}
         self.hold(token, self.prepared, token, "hold")
         if self.pending_idle:
             return
+        self.native_preparation = "pending"
+        order = self.native_order = str(time.monotonic_ns())
+        deadline = int(time.time() * 1000) + STEAM_PREPARE_START_MS
+
+        def prepare():
+            _, out = agent("--steam-prepare-native-suspend", token, str(deadline), order, timeout=STEAM_PREPARE_WAIT)
+            GLib.idle_add(self.steam_prepared, token, out.strip() or "uncertain")
+
+        threading.Thread(target=prepare, daemon=True).start()
+
+    def steam_prepared(self, token, outcome):
+        self.check_state()
+        if self.pending != token:
+            return False
+        self.native_preparation = outcome
+        self.native_signaled = True
+        print("== login1: Steam native preparation " + outcome, flush=True)
         self.notify(True)
         self.bus.flush(None, self.prepare_after_flush, token)
+        return False
 
     def prepare_after_flush(self, connection, result, token):
         try:
             connection.flush_finish(result)
         except GLib.Error as error:
             print("== login1: cannot prepare native sleep: " + str(error), file=sys.stderr)
-            self.resume()
+            if self.pending == token:
+                self.resume()
             return
         self.check_state()
         if self.pending == token:
@@ -254,10 +310,31 @@ class LoginManager:
             self.resume(force=True)
             if not idle:
                 return
-        threading.Thread(target=lambda: GLib.idle_add(self.replay_unless_awake, steam_asleep()), daemon=True).start()
+        self.ask_steam(steam_client())
 
-    def replay_unless_awake(self, asleep):
-        if asleep is False and self.pending is None:
+    def ask_steam(self, client):
+        self.asked_client = client
+        self.asked_sleeps = self.sleeps
+        if self.asking_steam:
+            return
+        self.asking_steam = True
+        sleeps = self.sleeps
+        threading.Thread(target=lambda: GLib.idle_add(self.replay_unless_awake, steam_asleep(), sleeps, client),
+                         daemon=True).start()
+
+    def replay_unless_awake(self, asleep, sleeps, client):
+        self.asking_steam = False
+        if client != steam_client():
+            print("== login1: Steam restarted; no sleep/wake replay", flush=True)
+        if client != steam_client() or sleeps != self.sleeps:
+            if (self.asked_client, self.asked_sleeps) != (client, sleeps) and self.asked_sleeps == self.sleeps:
+                self.ask_steam(self.asked_client)
+            return False
+        if self.pending is not None:
+            self.answer_missed = True
+            print("== login1: Steam answered during a pause", flush=True)
+            return False
+        if asleep is False:
             print("== login1: Steam is awake; no sleep/wake replay", flush=True)
             return False
         self.resume(force=True)
@@ -269,18 +346,52 @@ class LoginManager:
                 self.notify(True)
                 self.bus.flush(None, self.finish_recovery, None)
             return
+        token = self.pending
         idle = self.pending_idle
+        native = self.native_preparation
+        signaled = self.native_signaled
+        order = self.native_order
+        self.native_order = None
         self.pending = None
         self.pending_idle = False
+        self.native_preparation = None
+        self.native_signaled = False
         if self.preparation is not None:
             GLib.source_remove(self.preparation)
             self.preparation = None
         if self.timeout is not None:
             GLib.source_remove(self.timeout)
             self.timeout = None
-        if not idle:
+        missed = self.answer_missed
+        self.answer_missed = False
+        if not idle and (native is None or signaled):
             self.notify(False)
+        elif missed:
+            self.ask_steam(self.asked_client)
+        if native in ("pending", "uncertain", "coalesced") or native == "prepared" and not signaled:
+            phase = "uncertain" if signaled else "unsignaled"
+            self.deliver_native_wake(token, phase, order)
         self.release_later()
+
+    def cancel_native_wake(self):
+        if self.native_wake_work is not None:
+            self.native_wake_work.set()
+            self.native_wake_work = None
+
+    def deliver_native_wake(self, token, phase, order):
+        work = self.native_wake_work = threading.Event()
+
+        def deliver():
+            for delay in STEAM_WAKE_RETRY_DELAYS:
+                if work.wait(delay):
+                    return
+                code, outcome = agent("--steam-wake-native-suspend", token, phase, order, timeout=STEAM_WAKE_WAIT)
+                if code == 0 and outcome.strip() in ("ack", "miss"):
+                    return
+            if not work.is_set():
+                print("== login1: Steam native wake recovery not acknowledged", file=sys.stderr, flush=True)
+
+        threading.Thread(target=deliver, daemon=True).start()
 
     def finish_recovery(self, connection, result, _data):
         try:
@@ -292,6 +403,7 @@ class LoginManager:
 
 
 def agent(*args, timeout=ASLEEP_WAIT):
+    import subprocess
     try:
         done = subprocess.run([str(AGENT), *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, text=True, timeout=timeout)
@@ -300,8 +412,37 @@ def agent(*args, timeout=ASLEEP_WAIT):
     return done.returncode, done.stdout
 
 
+def steam_client():
+    home = os.environ.get("HOME") or "/root"
+    if os.environ.get("DD_STEAM_CLIENT_ARCH") == "x86_64":
+        home = os.environ.get("DD_X64_HOME") or home + "/.droiddeck-x64"
+    try:
+        client = int(Path(home, ".steam/steam.pid").read_text())
+    except (OSError, ValueError):
+        return None
+    return client if Path("/proc", str(client)).exists() else None
+
+
+def pages_held():
+    try:
+        holders = PAGES_HELD.read_text().split()
+    except OSError:
+        return False
+    return not holders or any(Path("/proc", holder).exists() for holder in holders)
+
+
 def steam_asleep():
-    return {0: True, 5: False}.get(agent("--steam-asleep")[0])
+    for delay in ASLEEP_RETRY_DELAYS:
+        time.sleep(delay)
+        held = True
+        while held:
+            while pages_held():
+                time.sleep(PAGES_HELD_POLL)
+            asleep = {0: True, 5: False}.get(agent("--steam-asleep")[0])
+            if asleep is not None:
+                return asleep
+            held = pages_held()
+    return None
 
 
 def steam_idle_inhibit(inhibit):
@@ -322,8 +463,8 @@ def load_netmanager():
     return module
 
 
-def main():
-    directory = os.environ.get("BL_LAUNCH_DIR")
+def main(argv):
+    directory = os.environ.get("DD_LAUNCH_DIR")
     if not directory or not Path(directory).is_dir():
         sys.exit("droiddeck-login1: no DroidDeck session directory")
     ready = Path(directory) / "steam-sleep-ready"
@@ -333,6 +474,8 @@ def main():
     acquired_names = set()
 
     def connected(bus, name):
+        # Losing the bus calls lost(). GDBus would end the process, which may be the agent.
+        bus.set_exit_on_close(False)
         if not manager:
             manager.append(LoginManager(bus, directory))
 
@@ -347,10 +490,11 @@ def main():
 
     owners = [Gio.bus_own_name(Gio.BusType.SYSTEM, name, Gio.BusNameOwnerFlags.NONE, connected, acquired, lost)
               for name in (NAME, UPOWER)]
-    if "--with-netmanager" in sys.argv[1:]:
+    if "--with-netmanager" in argv:
         owners.append(load_netmanager().own(loop))
     try:
-        loop.run()
+        # PyGObject's own MainLoop.run() looks for an asyncio loop to join.
+        getattr(super(GLib.MainLoop, loop), "run", loop.run)()
     finally:
         ready.unlink(missing_ok=True)
         for owner in owners:
@@ -358,4 +502,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])

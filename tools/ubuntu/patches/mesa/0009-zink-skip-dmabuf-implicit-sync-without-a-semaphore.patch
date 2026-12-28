@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: The412Banner <205237651+The412Banner@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 21:15:00 +0000
+Subject: [PATCH] zink: skip dma-buf implicit sync when no exportable semaphore
+ can be created
+
+zink_screen_export_dmabuf_semaphore() exports the dma-buf's sync file and
+imports it into a semaphore from zink_create_exportable_semaphore(). That
+returns VK_NULL_HANDLE when the driver's vkCreateSemaphore() fails for a
+SYNC_FD-exportable semaphore, and the null handle went straight into
+vkImportSemaphoreFdKHR() with VK_SEMAPHORE_IMPORT_TEMPORARY_BIT. The
+common runtime then reads the semaphore's type through a null pointer.
+
+On PanVK for Arm's kbase driver (Mali-G57 MC2, MT6789) Xwayland's glamor
+crashed this way, at address 0x40 in vk_common_ImportSemaphoreFdKHR(), the
+first time it used a client's dma-buf, and gamescope aborted with it. Treat
+the failure like a failed sync file export: close the sync file and return
+VK_NULL_HANDLE, which the caller already skips.
+
+The submit side has the same gap: zink_end_batch() leaves a semaphore out of
+signal_semaphores when it cannot be created, but submit_queue() still read one
+entry per exported dma-buf and crashed on the empty array. Stop at the number
+of semaphores there are; one submit signals them all, so their order does not
+matter. Both are still present in Mesa main.
+---
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -2497,6 +2497,15 @@
+    }
+ 
+    sem = zink_create_exportable_semaphore(screen);
++   if (unlikely(!sem)) {
++      static bool warned;
++      if (!warned) {
++         warned = true;
++         mesa_loge("MESA: Unable to create an exportable semaphore; skipping implicit sync for dma-bufs");
++      }
++      close(export.fd);
++      return VK_NULL_HANDLE;
++   }
+ 
+    const VkImportSemaphoreFdInfoKHR sdi = {
+       .sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
+--- a/src/gallium/drivers/zink/zink_batch.c
++++ b/src/gallium/drivers/zink/zink_batch.c
+@@ -826,10 +826,11 @@
+ 
+    unsigned i = 0;
+    VkSemaphore *sem = bs->signal_semaphores.data;
++   unsigned num_sems = util_dynarray_num_elements(&bs->signal_semaphores, VkSemaphore);
+    set_foreach(&bs->dmabuf_exports, entry) {
+       struct zink_resource *res = (void*)entry->key;
+       if (res->obj->exportable_dmabuf) {
+-         for (; res; res = zink_resource(res->base.b.next))
++         for (; res && i < num_sems; res = zink_resource(res->base.b.next))
+             zink_screen_import_dmabuf_semaphore(screen, res, sem[i++]);
+       }
+ 

@@ -1,12 +1,15 @@
 buildscript {
     repositories {
         google()
+        if (System.getenv('CI')) maven { url 'https://maven-central.storage-download.googleapis.com/maven2' }
         mavenCentral()
         gradlePluginPortal()
     }
     dependencies {
-        classpath 'com.android.tools.build:gradle:8.8.0'
         classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:2.1.0'
-        classpath 'org.jetbrains.kotlin:compose-compiler-gradle-plugin:2.1.0'
+        if (!providers.gradleProperty('xrCoreOnly').getOrElse('false').toBoolean()) {
+            classpath 'com.android.tools.build:gradle:8.8.0'
+            classpath 'org.jetbrains.kotlin:compose-compiler-gradle-plugin:2.1.0'
+        }
     }
 }

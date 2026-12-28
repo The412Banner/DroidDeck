@@ -12,6 +12,7 @@ import com.droiddeck.launcher.stores.StoreInstalls
 import com.droiddeck.launcher.stores.StoreNet
 import com.droiddeck.launcher.stores.download.DownloadQueue
 import com.droiddeck.launcher.stores.download.DownloadStage
+import com.droiddeck.launcher.stores.download.ResumeRetry
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
@@ -31,6 +32,7 @@ internal class ItchInstaller(
     private val unpacker = StoreArchiveUnpacker(app, cancelled, "itch.io", R.string.stores_itch_archive, R.string.stores_itch_extract_failed, "itch-unrar")
 
     override fun run(handle: DownloadQueue.JobHandle): String? {
+        if (cancelled.get() || handle.isCancelled) return null
         val key = ItchAuth.key(app)
         if (key.isBlank()) throw IllegalStateException(app.getString(R.string.stores_sync_sign_in))
         val downloadKeyId = item.extra["downloadKeyId"].orEmpty()
@@ -40,6 +42,7 @@ internal class ItchInstaller(
         previous = before
         updating = before != null && (before.isInstalled || before.state == StoreGameSidecar.STATE_UPDATING)
         val resuming = before?.let { it.state == StoreGameSidecar.STATE_INSTALLING && it.id == item.id } == true
+        if (cancelled.get() || handle.isCancelled) return null
         StoreInstalls.begin(folder, Store.ITCH, item.id, item.title, item.imageUrl, item.imageUrl)
         handle.stage(DownloadStage.MANIFEST)
         val uploads = ItchApi.uploads(key, gameId, downloadKeyId)
@@ -47,6 +50,7 @@ internal class ItchInstaller(
         val upload = (if (chosen.isBlank()) ItchUploads.windows(uploads) else ItchUploads.byId(uploads, chosen))
             ?: throw IllegalStateException(app.getString(R.string.stores_itch_no_upload))
         val uploadId = upload.optString("id")
+        val linux = ItchUploads.linuxOnly(ItchUploads.platforms(upload))
         val filename = ItchUploads.filename(upload)
         val size = ItchUploads.size(upload)
         val scratch = StoreInstallRoot.scratchDir(app, Store.ITCH, item.id)
@@ -62,7 +66,7 @@ internal class ItchInstaller(
             }
             var picked: String? = null
             if (patched) {
-                picked = install(archive, filename, handle, resuming, true)
+                picked = install(archive, filename, handle, resuming, linux, true)
                 if (picked == null) {
                     if (cancelled.get()) return null
                     handle.log("itch.io: the patched copy of ${item.title} has no exe, doing a full update")
@@ -74,7 +78,7 @@ internal class ItchInstaller(
                 download(key, downloadKeyId, uploadId, upload.optString("updated_at", upload.optString("updatedAt")), archive, size, handle)
                 if (cancelled.get()) return null
                 handle.stage(DownloadStage.INSTALL)
-                picked = install(archive, filename, handle, resuming, false)
+                picked = install(archive, filename, handle, resuming, linux, false)
             }
             picked
         } catch (t: Throwable) {
@@ -88,6 +92,7 @@ internal class ItchInstaller(
         }
         archive.delete()
         StoreInstalls.deleteTree(scratch)
+        if (linux) File(folder, exe).takeIf { StoreExe.inside(folder, it) }?.setExecutable(true, false)
         val sidecar = StoreGameSidecar(
             store = Store.ITCH,
             id = item.id,
@@ -99,7 +104,8 @@ internal class ItchInstaller(
             installedAt = System.currentTimeMillis(),
             cover = item.imageUrl,
             hero = item.imageUrl,
-            extra = mapOf("gameId" to gameId, "downloadKeyId" to downloadKeyId, "uploadId" to uploadId, "buildId" to buildId),
+            extra = mapOf("gameId" to gameId, "downloadKeyId" to downloadKeyId, "uploadId" to uploadId, "buildId" to buildId) +
+                if (linux) mapOf(StoreGameSidecar.PLATFORM to StoreGameSidecar.LINUX) else emptyMap(),
             cloud = false,
         )
         StoreInstalls.complete(app, folder, sidecar) { done, steps -> handle.stageProgress(done.toLong(), steps.toLong()) }
@@ -135,6 +141,12 @@ internal class ItchInstaller(
             handle.progress(expected, expected)
             return
         }
+        ResumeRetry.run({ cancelled.get() }, { target.length() }, { handle.log("itch.io: $it") }) {
+            fetch(key, downloadKeyId, uploadId, target, expected, handle)
+        }
+    }
+
+    private fun fetch(key: String, downloadKeyId: String, uploadId: String, target: File, expected: Long, handle: DownloadQueue.JobHandle) {
         for (attempt in 0..1) {
             val have = target.length()
             var conn: HttpURLConnection? = null
@@ -153,6 +165,7 @@ internal class ItchInstaller(
                     target.delete()
                     continue
                 }
+                if (code >= 500) throw java.io.IOException(app.getString(R.string.stores_itch_download_failed, code))
                 if (code !in 200..299) throw IllegalStateException(app.getString(R.string.stores_itch_download_failed, code))
                 val append = code == 206 && have > 0
                 if (have > 0) handle.log(if (append) "itch.io: resuming at ${have} bytes" else "itch.io: server ignored the resume, starting over")
@@ -172,7 +185,7 @@ internal class ItchInstaller(
                         }
                     }
                 }
-                if (total > 0 && done < total) throw IllegalStateException(app.getString(R.string.stores_itch_download_failed, code))
+                if (total > 0 && done < total) throw java.io.IOException(app.getString(R.string.stores_itch_download_failed, code))
                 return
             } finally {
                 runCatching { conn?.disconnect() }
@@ -211,7 +224,7 @@ internal class ItchInstaller(
         return false
     }
 
-    private fun install(archive: File, filename: String, handle: DownloadQueue.JobHandle, resuming: Boolean, patched: Boolean = false): String? {
+    private fun install(archive: File, filename: String, handle: DownloadQueue.JobHandle, resuming: Boolean, linux: Boolean, patched: Boolean = false): String? {
         work = if (updating) File(folder, ItchStaging.DIR) else folder
         if (updating && !patched) ItchStaging.delete(work)
         work.mkdirs()
@@ -220,7 +233,8 @@ internal class ItchInstaller(
         val exe = try {
             if (!patched) unpacker.unpack(archive, filename, handle)
             val hint = filename.substringBeforeLast('.')
-            var picked = StoreExe.pick(work, hint.ifBlank { null }, item.title)
+            fun pick(hint: String?) = if (linux) StoreExe.pickLinux(work, hint, item.title) else StoreExe.pick(work, hint, item.title)
+            var picked = pick(hint.ifBlank { null })
             var passes = 0
             while (picked.isBlank() && passes < 2 && !cancelled.get()) {
                 val inner = ItchArchives.inner(work) ?: break
@@ -228,7 +242,7 @@ internal class ItchInstaller(
                 unpacker.unpack(inner, inner.name, handle)
                 if (cancelled.get()) break
                 inner.delete()
-                picked = StoreExe.pick(work, inner.name.substringBeforeLast('.').takeIf { it.endsWith(".exe", ignoreCase = true) }, item.title)
+                picked = pick(inner.name.substringBeforeLast('.').takeIf { linux || it.endsWith(".exe", ignoreCase = true) })
                 passes++
             }
             picked
@@ -237,7 +251,7 @@ internal class ItchInstaller(
             throw t
         }
         if (exe.isBlank()) {
-            handle.log("itch.io: no exe found in ${folder.name}")
+            handle.log("itch.io: no ${if (linux) "Linux program" else "exe"} found in ${folder.name}")
             if (updating) ItchStaging.delete(work)
             return null
         }

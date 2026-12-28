@@ -1,0 +1,54 @@
+--- /dev/null
++++ b/src/composite_encoding.h
+@@ -0,0 +1,6 @@
++#pragma once
++
++static inline bool composite_encodes_output( bool bOutputColorMgmt, bool bLayersEncodedByLuts )
++{
++	return bOutputColorMgmt || !bLayersEncodedByLuts;
++}
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -45,6 +45,7 @@
+ #include "log.hpp"
+ #include "Utils/Process.h"
+ #include "output_image_pick.hpp"
++#include "composite_encoding.h"
+ 
+ #include "cs_composite_blit.h"
+ #include "cs_composite_blur.h"
+@@ -4431,11 +4432,20 @@
+ 	}
+ }
+ 
++static EOTF composite_output_eotf( const struct FrameInfo_t *frameInfo )
++{
++	bool bLuts = false;
++	for (uint32_t i = 0; i < EOTF_Count; i++)
++		bLuts |= frameInfo->shaperLut[i] != nullptr;
++
++	if ( composite_encodes_output( frameInfo->applyOutputColorMgmt, bLuts ) )
++		return frameInfo->outputEncodingEOTF;
++	return EOTF_Count; //Disable blending stuff.
++}
++
+ std::optional<uint64_t> vulkan_screenshot( const struct FrameInfo_t *frameInfo, gamescope::Rc<CVulkanTexture> pScreenshotTexture, gamescope::Rc<CVulkanTexture> pYUVOutTexture )
+ {
+-	EOTF outputTF = frameInfo->outputEncodingEOTF;
+-	if (!frameInfo->applyOutputColorMgmt)
+-		outputTF = EOTF_Count; //Disable blending stuff.
++	const EOTF outputTF = composite_output_eotf( frameInfo );
+ 
+ 	auto cmdBuffer = g_device.commandBuffer();
+ 
+@@ -4702,9 +4712,7 @@
+ 
+ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamescope::Rc<CVulkanTexture> pPipewireTexture, bool partial, gamescope::Rc<CVulkanTexture> pOutputOverride, bool increment, std::unique_ptr<CVulkanCmdBuffer> pInCommandBuffer )
+ {
+-	EOTF outputTF = frameInfo->outputEncodingEOTF;
+-	if (!frameInfo->applyOutputColorMgmt)
+-		outputTF = EOTF_Count; //Disable blending stuff.
++	const EOTF outputTF = composite_output_eotf( frameInfo );
+ 
+ 	g_pLastReshadeEffect = nullptr;
+ 	if (!g_reshade_effect.empty())

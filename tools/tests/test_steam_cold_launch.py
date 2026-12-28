@@ -8,7 +8,7 @@ import unittest
 SESSION = Path(__file__).resolve().parents[1] / "linuxfs/overlay/usr/local/bin/droiddeck-session"
 SOURCE = SESSION.read_text()
 START = SOURCE.index("    steam_hold_launch() {")
-END = SOURCE.index('    if [ -s "$HOME/.bl-autolaunch" ]; then', START)
+END = SOURCE.index('    if [ -s "$HOME/.dd-autolaunch" ]; then', START)
 assert START >= 0
 LAUNCH_BLOCK = textwrap.dedent(SOURCE[START:END])
 SHORTCUT = str((3551182975 << 32) | 0x02000000)
@@ -57,7 +57,7 @@ class SteamColdLaunchTest(unittest.TestCase):
         self.block = LAUNCH_BLOCK.replace("/usr/local/bin/droiddeck-agent", str(agent))
 
     def run_launch(self, target, focus="769", helper_status=0, running_after=999, ready_status=0):
-        env = dict(os.environ, HOME=str(self.root), BL_LAUNCH_DIR=str(self.launch_dir),
+        env = dict(os.environ, HOME=str(self.root), DD_LAUNCH_DIR=str(self.launch_dir),
                    PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
                    AGENT_ARGS=str(self.agent_args), SLEEP_ARGS=str(self.sleep_args),
                    AGENT_COUNT=str(self.agent_count), AGENT_STATUS=str(helper_status),
@@ -97,12 +97,32 @@ class SteamColdLaunchTest(unittest.TestCase):
         result = self.run_launch("413150", ready_status=1)
         self.assertEqual("413150", (self.launch_dir / "steam-game").read_text().strip())
         self.assertEqual(1, len(self.hand_offs(result)), result.stdout)
-        self.assertEqual(["1"] * 30, self.sleep_args.read_text().split())
+        self.assertEqual(["1"] * 60, self.sleep_args.read_text().split())
+
+    def test_a_newer_request_still_in_the_mailbox_replaces_the_held_launch(self):
+        (self.launch_dir / "steam-game").write_text("620\n")
+        result = self.run_launch("413150")
+        self.assertEqual("620", (self.launch_dir / "steam-game").read_text().strip())
+        self.assertEqual([], self.hand_offs(result), result.stdout)
+
+    def test_a_newer_request_already_taken_replaces_the_held_launch(self):
+        agent = self.bin / "droiddeck-agent"
+        agent.write_text(agent.read_text().replace(
+            "#!/bin/sh\n", "#!/bin/sh\necho 620 > \"$DD_LAUNCH_DIR/steam-game-taken\"\n", 1))
+        result = self.run_launch("413150")
+        self.assertFalse((self.launch_dir / "steam-game").exists())
+        self.assertEqual([], self.hand_offs(result), result.stdout)
+
+    def test_a_request_taken_before_the_hold_does_not_stop_it(self):
+        (self.launch_dir / "steam-game-taken").write_text("620\n")
+        result = self.run_launch("413150")
+        self.assertEqual("413150", (self.launch_dir / "steam-game").read_text().strip())
+        self.assertEqual(1, len(self.hand_offs(result)), result.stdout)
 
     def test_a_focus_change_does_not_end_the_readiness_wait(self):
         result = self.run_launch("413150", focus="769 4242", ready_status=1)
         self.assertEqual(1, len(self.hand_offs(result)), result.stdout)
-        self.assertEqual(["1"] * 30, self.sleep_args.read_text().split())
+        self.assertEqual(["1"] * 60, self.sleep_args.read_text().split())
 
     def test_a_game_still_starting_without_a_window_is_not_launched_twice(self):
         result = self.run_launch(SHORTCUT, running_after=1)
@@ -133,11 +153,11 @@ class SteamColdLaunchTest(unittest.TestCase):
         self.assertIn("--steam-ready", self.agent_args.read_text())
 
     def test_a_restart_for_a_game_uses_the_same_hand_off(self):
-        loop = SOURCE[SOURCE.index('      if [ -s "$HOME/.bl-restart-game" ]; then'):SOURCE.index('      if [ -f "$HOME/.bl-restart-once" ]; then')]
-        self.assertIn('steam_hold_launch "$_bl_again" &', loop)
+        loop = SOURCE[SOURCE.index('      if [ -s "$HOME/.dd-restart-game" ]; then'):SOURCE.index('      if [ -f "$HOME/.dd-restart-once" ]; then')]
+        self.assertIn('steam_hold_launch "$_dd_again" &', loop)
         self.assertNotIn("set -- \"steam://rungameid/", loop)
         script = self.block + '\nsteam_hold_launch "%s"\n' % SHORTCUT
-        env = dict(os.environ, HOME=str(self.root), BL_LAUNCH_DIR=str(self.launch_dir),
+        env = dict(os.environ, HOME=str(self.root), DD_LAUNCH_DIR=str(self.launch_dir),
                    PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
                    AGENT_ARGS=str(self.agent_args), SLEEP_ARGS=str(self.sleep_args),
                    AGENT_COUNT=str(self.agent_count), AGENT_STATUS="1",

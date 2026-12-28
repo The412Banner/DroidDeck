@@ -1,0 +1,205 @@
+diff --git a/src/Backends/WaylandBackend.cpp b/src/Backends/WaylandBackend.cpp
+index 64bb9187..a737c8ae 100644
+--- a/src/Backends/WaylandBackend.cpp
++++ b/src/Backends/WaylandBackend.cpp
+@@ -1213,6 +1213,28 @@ namespace gamescope
+             !static_cast<CWaylandFb *>( layer.tex->GetBackendFb()->EnsureImported() )->GetHostBuffer();
+     }
+ 
++    // One opaque SDR picture, scaled up to exactly the whole output with the plain linear filter, looks the same when
++    // the host does the scaling.
++    static bool CanCompositeAtGameSize( const FrameInfo_t &frame )
++    {
++        if ( frame.layers.count() != 1 || g_bOutputHDREnabled || g_uOutputRotation || g_uCompositeDebug ||
++             frame.eUpscaleScaler == GamescopeUpscaleScaler::INTEGER )
++            return false;
++
++        const FrameInfo_t::Layer_t &layer = frame.layers.get( 0 );
++        if ( !layer.tex || layer.zpos != g_zposBase || layer.opacity != 1.0f || layer.isYcbcr() ||
++             layer.hdr_metadata_blob || layer.ctm || ColorspaceIsHDR( layer.colorspace ) ||
++             layer.filter != GamescopeUpscaleFilter::LINEAR )
++            return false;
++
++        if ( !( layer.scale.x > 0.0f && layer.scale.x < 1.0f && layer.scale.y > 0.0f && layer.scale.y < 1.0f ) )
++            return false;
++
++        return std::abs( layer.offset.x ) < 0.5f && std::abs( layer.offset.y ) < 0.5f &&
++            std::abs( layer.tex->width() / double( layer.scale.x ) - g_nOutputWidth ) < 0.01 &&
++            std::abs( layer.tex->height() / double( layer.scale.y ) - g_nOutputHeight ) < 0.01;
++    }
++
+     int CWaylandConnector::Present( const FrameInfo_t *pFrameInfo, bool bAsync )
+     {
+         droiddeck::frame_trace::Record( droiddeck::frame_trace::Event::OutputPresent );
+@@ -1241,7 +1263,7 @@ namespace gamescope
+             const wlserver_vk_swapchain_feedback *pSwapchain = steamcompmgr_get_base_layer_swapchain_feedback();
+             const bool bOutlastsScanout = m_ForwardPace.Update( pFrameInfo->layers.get( 0 ).tex.get(),
+                 pSwapchain ? pSwapchain->image_count : 0, get_time_in_nanos() );
+-            bNeedsFullComposite |= m_pBackend->HostReleasesBeforeScanout() &&
++            const bool bForRelease = m_pBackend->HostReleasesBeforeScanout() &&
+                 !( bOutlastsScanout && pFrameInfo->layers.count() == 1 );
+             bNeedsFullComposite |= cv_wayland_overlay_planes >= 0 && pFrameInfo->layers.count() > 1 + cv_wayland_overlay_planes;
+             bNeedsFullComposite |= pFrameInfo->useFSRLayer0;
+@@ -1264,6 +1286,17 @@ namespace gamescope
+ 
+             bNeedsFullComposite |= !!(g_uCompositeDebug & CompositeDebugFlag::Heatmap);
+ 
++            const bool bAtGameSize = bForRelease && !bNeedsFullComposite && CanCompositeAtGameSize( *pFrameInfo );
++            bNeedsFullComposite |= bForRelease;
++            {
++                static bool s_bWasAtGameSize = false;
++                if ( bAtGameSize != s_bWasAtGameSize )
++                {
++                    s_bWasAtGameSize = bAtGameSize;
++                    xdg_log.infof( "Compositing at %s size", bAtGameSize ? "the game's" : "the output's" );
++                }
++            }
++
+             if ( !bNeedsFullComposite )
+             {
+                 bool bNeedsBacking = true;
+@@ -1303,7 +1336,23 @@ namespace gamescope
+             }
+             else
+             {
+-                std::optional oCompositeResult = vulkan_composite( (FrameInfo_t *)pFrameInfo, nullptr, false );
++                gamescope::Rc<CVulkanTexture> pGameSize;
++                std::optional<uint64_t> oCompositeResult;
++                FrameInfo_t gameFrame;
++                if ( bAtGameSize )
++                {
++                    gameFrame = *pFrameInfo;
++                    gameFrame.layers.get( 0 ).scale = { 1.0f, 1.0f };
++                    gameFrame.layers.get( 0 ).offset = { 0.0f, 0.0f };
++                    pGameSize = vulkan_next_game_size_image( gameFrame.layers.get( 0 ).tex->width(), gameFrame.layers.get( 0 ).tex->height() );
++                }
++                if ( pGameSize )
++                {
++                    oCompositeResult = vulkan_composite( &gameFrame, nullptr, false, pGameSize );
++                    vulkan_release_idle_output_images();
++                }
++                else
++                    oCompositeResult = vulkan_composite( (FrameInfo_t *)pFrameInfo, nullptr, false );
+ 
+                 if ( !oCompositeResult )
+                 {
+@@ -1319,7 +1368,13 @@ namespace gamescope
+                 compositeLayer.opacity = 1.0;
+                 compositeLayer.zpos = g_zposBase;
+ 
+-                compositeLayer.tex = vulkan_get_last_output_image( false, false );
++                if ( pGameSize )
++                {
++                    compositeLayer.scale = pFrameInfo->layers.get( 0 ).scale;
++                    compositeLayer.tex = pGameSize;
++                }
++                else
++                    compositeLayer.tex = vulkan_get_last_output_image( false, false );
+                 compositeLayer.applyColorMgmt = false;
+ 
+                 compositeLayer.filter = GamescopeUpscaleFilter::NEAREST;
+@@ -1331,6 +1386,8 @@ namespace gamescope
+                 for ( size_t i = 1; i < std::size( m_Planes ); i++ )
+                     m_Planes[i].Present( nullptr );
+             }
++
++            vulkan_release_idle_game_size_images();
+         }
+ 
+         for ( int i = int( std::size( m_Planes ) ) - 1; i >= 0; i-- )
+diff --git a/src/rendervulkan.cpp b/src/rendervulkan.cpp
+index 42bc691e..47424930 100644
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -4734,6 +4734,67 @@ static uint32_t vulkan_free_output_image( uint32_t nFirst )
+ 	return pick.image;
+ }
+ 
++static std::array<gamescope::OwningRc<CVulkanTexture>, 4> s_GameSizeImages;
++static uint64_t s_ulLastGameSizeComposite = 0;
++
++void vulkan_release_idle_game_size_images()
++{
++	if ( s_GameSizeImages[ 0 ] != nullptr && get_time_in_nanos() - s_ulLastGameSizeComposite >= 10'000'000'000ul )
++		s_GameSizeImages = {};
++}
++
++gamescope::Rc<CVulkanTexture> vulkan_next_game_size_image( uint32_t uWidth, uint32_t uHeight )
++{
++	static uint32_t s_uLast;
++	static uint32_t s_uFailed[ 3 ];
++
++	if ( GetBackend()->UsesVulkanSwapchain() || g_output.uOutputFormat == DRM_FORMAT_INVALID )
++		return nullptr;
++	if ( s_uFailed[ 0 ] == uWidth && s_uFailed[ 1 ] == uHeight && s_uFailed[ 2 ] == g_output.uOutputFormat )
++		return nullptr;
++
++	if ( s_GameSizeImages[ 0 ] == nullptr || s_GameSizeImages[ 0 ]->width() != uWidth ||
++	     s_GameSizeImages[ 0 ]->height() != uHeight || s_GameSizeImages[ 0 ]->drmFormat() != g_output.uOutputFormat )
++	{
++		g_device.waitIdle();
++		s_GameSizeImages = {};
++		CVulkanTexture::createFlags flags;
++		flags.bFlippable = true;
++		flags.bStorage = true;
++		flags.bSampled = true;
++		flags.bOutputImage = true;
++		for ( auto &pImage : s_GameSizeImages )
++		{
++			pImage = new CVulkanTexture();
++			if ( !pImage->BInit( uWidth, uHeight, 1u, g_output.uOutputFormat, flags ) )
++			{
++				s_GameSizeImages = {};
++				s_uFailed[ 0 ] = uWidth;
++				s_uFailed[ 1 ] = uHeight;
++				s_uFailed[ 2 ] = g_output.uOutputFormat;
++				return nullptr;
++			}
++		}
++		s_uLast = 0;
++	}
++	s_ulLastGameSizeComposite = get_time_in_nanos();
++
++	auto held = []( uint32_t i ) { return s_GameSizeImages[ i ]->GetBackendFb() && s_GameSizeImages[ i ]->GetBackendFb()->HeldByHost(); };
++	auto busy = []( uint32_t i ) { return s_GameSizeImages[ i ]->GetBackendFb() && gamescope::DmabufScanoutPending( s_GameSizeImages[ i ]->dmabuf().fd[0] ); };
++	const gamescope::OutputImagePick pick = gamescope::PickOutputImage( s_GameSizeImages.size(), ( s_uLast + 1 ) % s_GameSizeImages.size(),
++		s_uLast, s_uLast, held, busy );
++	if ( held( pick.image ) )
++		return nullptr;
++	if ( pick.scanoutPending )
++	{
++		gamescope::WaitDmabufScanout( s_GameSizeImages[ pick.image ]->dmabuf().fd[0], 100 );
++		if ( busy( pick.image ) )
++			return nullptr;
++	}
++	s_uLast = pick.image;
++	return s_GameSizeImages[ pick.image ].get();
++}
++
+ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamescope::Rc<CVulkanTexture> pPipewireTexture, bool partial, gamescope::Rc<CVulkanTexture> pOutputOverride, bool increment, std::unique_ptr<CVulkanCmdBuffer> pInCommandBuffer )
+ {
+ 	const EOTF outputTF = composite_output_eotf( frameInfo );
+@@ -4928,7 +4989,9 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
+ 
+ 		const int pixelsPerGroup = 8;
+ 
+-		cmdBuffer->dispatch(div_roundup(currentOutputWidth, pixelsPerGroup), div_roundup(currentOutputHeight, pixelsPerGroup));
++		const bool bSmaller = pOutputOverride && compositeImage->width() < currentOutputWidth && compositeImage->height() < currentOutputHeight;
++		cmdBuffer->dispatch(div_roundup(bSmaller ? compositeImage->width() : currentOutputWidth, pixelsPerGroup),
++			div_roundup(bSmaller ? compositeImage->height() : currentOutputHeight, pixelsPerGroup));
+ 	}
+ 
+ 	if ( pPipewireTexture != nullptr )
+diff --git a/src/rendervulkan.hpp b/src/rendervulkan.hpp
+index 7b787ae2..6a5f93e6 100644
+--- a/src/rendervulkan.hpp
++++ b/src/rendervulkan.hpp
+@@ -467,6 +467,8 @@ gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_dmabuf( struct wl
+ gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_bits( uint32_t width, uint32_t height, uint32_t contentWidth, uint32_t contentHeight, uint32_t drmFormat, CVulkanTexture::createFlags texCreateFlags, void *bits );
+ gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_wlr_buffer( struct wlr_buffer *buf, gamescope::OwningRc<gamescope::IBackendFb> pBackendFb );
+ 
++gamescope::Rc<CVulkanTexture> vulkan_next_game_size_image( uint32_t uWidth, uint32_t uHeight );
++void vulkan_release_idle_game_size_images();
+ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamescope::Rc<CVulkanTexture> pScreenshotTexture, bool partial, gamescope::Rc<CVulkanTexture> pOutputOverride = nullptr, bool increment = true, std::unique_ptr<CVulkanCmdBuffer> pInCommandBuffer = nullptr );
+ void vulkan_wait( uint64_t ulSeqNo, bool bReset );
+ gamescope::Rc<CVulkanTexture> vulkan_get_last_output_image( bool partial, bool defer );

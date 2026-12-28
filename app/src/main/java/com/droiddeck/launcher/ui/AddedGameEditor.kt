@@ -19,6 +19,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.Image
@@ -33,7 +34,9 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -70,10 +73,14 @@ import com.droiddeck.launcher.frontend.AddedGameArt
 import com.droiddeck.launcher.frontend.AddedGameEdits
 import com.droiddeck.launcher.frontend.AddedGames
 import com.droiddeck.launcher.frontend.LogoPosition
+import com.droiddeck.launcher.frontend.SoundtrackCollectionArt
 import com.droiddeck.launcher.frontend.SteamGameArt
 import com.droiddeck.launcher.frontend.SteamGridDb
+import com.droiddeck.launcher.frontend.SteamInputOverride
 import com.droiddeck.launcher.frontend.SteamLaunchOptions
+import com.droiddeck.launcher.frontend.Trainers
 import com.droiddeck.launcher.session.SessionPrefs
+import com.droiddeck.launcher.session.SessionState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -179,6 +186,16 @@ internal class ArtTarget(
             { c, value -> AddedGameEdits.setLogoPosition(c, game.folder.path, value) },
         )
 
+        fun ofCollection(id: Int, name: String, root: java.io.File? = null) = ArtTarget(
+            name,
+            { c, _ -> SoundtrackCollectionArt.source(c, id) },
+            { c, _ -> AddedGameArt.Choices(SoundtrackCollectionArt.options(c, id, root), SteamGridDb.Status.OK) },
+            { c, _, option -> SoundtrackCollectionArt.choose(c, id, option) },
+            { c, _ -> SoundtrackCollectionArt.reset(c, id) },
+            { _ -> null },
+            { _, _ -> false },
+        )
+
         fun of(game: com.droiddeck.launcher.frontend.Library.SteamGame) = ArtTarget(
             game.name,
             { c, slot -> SteamGameArt.chosenSource(c, game.appId, slot).second },
@@ -200,6 +217,12 @@ internal fun SteamGameArtEditor(
 }
 
 @Composable
+internal fun CollectionArtEditor(id: Int, name: String, root: java.io.File? = null, onClose: () -> Unit, onChanged: () -> Unit) {
+    val target = remember(id, root) { ArtTarget.ofCollection(id, name, root) }
+    ArtOnlyEditor(name, target, id, { SoundtrackCollectionArt.describe(it, id, root) }, onClose, onChanged, listOf(AddedGameArt.Slot.COVER))
+}
+
+@Composable
 internal fun StoreGameArtEditor(folder: String, name: String, onClose: () -> Unit, onChanged: () -> Unit) {
     val app = LocalContext.current.applicationContext
     var game by remember(folder) { mutableStateOf<AddedGames.Game?>(null) }
@@ -212,14 +235,14 @@ internal fun StoreGameArtEditor(folder: String, name: String, onClose: () -> Uni
 @Composable
 private fun ArtOnlyEditor(
     name: String, target: ArtTarget?, refresh: Any?, describe: (Context) -> List<AddedGameArt.SlotState>,
-    onClose: () -> Unit, onChanged: () -> Unit,
+    onClose: () -> Unit, onChanged: () -> Unit, slots: List<AddedGameArt.Slot> = AddedGameArt.Slot.values().toList(),
 ) {
     val app = LocalContext.current.applicationContext
     val shown = rememberShown(onClose)
     val close = { shown.targetState = false }
     var version by remember { mutableIntStateOf(0) }
     var arts by remember { mutableStateOf<List<AddedGameArt.SlotState>>(emptyList()) }
-    var artSlot by remember { mutableStateOf<AddedGameArt.Slot?>(null) }
+    var artSlot by rememberSaveable { mutableStateOf<AddedGameArt.Slot?>(null) }
     var logoOpen by remember { mutableStateOf(false) }
     val position = rememberLogoPosition(target, version)
     LaunchedEffect(version, refresh) { if (target != null) arts = withContext(Dispatchers.IO) { describe(app) } }
@@ -233,7 +256,7 @@ private fun ArtOnlyEditor(
             modifier = Modifier.fillMaxWidth().heightIn(max = maxHeight).verticalScroll(rememberScrollState()),
         ) {
             Text(stringResource(R.string.edit_artwork), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(start = 4.dp, top = 2.dp))
-            for (slot in AddedGameArt.Slot.values()) key(slot) {
+            for (slot in slots) key(slot) {
                 val state = arts.firstOrNull { it.slot == slot }
                 FieldRow(slot.label(), focus = if (slot == AddedGameArt.Slot.COVER) first else null, onClick = { if (target != null) artSlot = slot }) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -242,7 +265,7 @@ private fun ArtOnlyEditor(
                     }
                 }
             }
-            PickerRow(Icons.Outlined.Tune, stringResource(R.string.art_adjust_logo), logoPositionSummary(position?.value), enabled = target != null && position != null) { logoOpen = true }
+            if (AddedGameArt.Slot.LOGO in slots) PickerRow(Icons.Outlined.Tune, stringResource(R.string.art_adjust_logo), logoPositionSummary(position?.value), enabled = target != null && position != null) { logoOpen = true }
         }
     }
     val chosen = target ?: return
@@ -254,7 +277,7 @@ private fun ArtOnlyEditor(
 }
 
 @Composable
-internal fun SteamLaunchOptionsPanel(appId: Int) {
+internal fun SteamLaunchOptionsPanel(appId: Int, shortcut: Boolean = false) {
     val app = LocalContext.current.applicationContext
     val colors = MaterialTheme.colorScheme
     val scope = rememberCoroutineScope()
@@ -265,7 +288,7 @@ internal fun SteamLaunchOptionsPanel(appId: Int) {
     var loading by remember(appId) { mutableStateOf(false) }
     var error by remember(appId) { mutableStateOf<Int?>(null) }
     LaunchedEffect(appId, version) {
-        options = withContext(Dispatchers.IO) { SteamLaunchOptions.current(app, appId) } ?: options.orEmpty()
+        options = withContext(Dispatchers.IO) { SteamLaunchOptions.current(app, appId, shortcut) } ?: options.orEmpty()
         loading = false
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -282,12 +305,12 @@ internal fun SteamLaunchOptionsPanel(appId: Int) {
     Column(Modifier.fillMaxWidth().tabPanel(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         val value = options
         MenuItem(
-            stringResource(R.string.edit_launch_options), checked = false, enabled = value != null && !saving && !loading,
+            stringResource(R.string.edit_launch_options), checked = false, enabled = !shortcut && value != null && !saving && !loading,
             detail = if (value == null || saving || loading) "…" else value.ifEmpty { "—" },
         ) { if (!saving && !loading) options?.let { editing = it } }
         val message = error
         Text(
-            stringResource(message ?: R.string.edit_launch_options_steam_hint),
+            stringResource(message ?: if (shortcut) R.string.edit_launch_options_shortcut_hint else R.string.edit_launch_options_steam_hint),
             fontSize = 12.sp,
             color = if (message == null) colors.onSurfaceVariant else colors.error,
             modifier = Modifier.padding(start = 4.dp),
@@ -316,6 +339,107 @@ internal fun SteamLaunchOptionsPanel(appId: Int) {
                 saving = false
             }
         }
+    }
+}
+
+@Composable
+internal fun SteamInputOverridePanel(appId: Int) {
+    val app = LocalContext.current.applicationContext
+    val colors = MaterialTheme.colorScheme
+    val scope = rememberCoroutineScope()
+    var selected by remember(appId) { mutableStateOf<SteamInputOverride.Mode?>(null) }
+    var version by remember(appId) { mutableIntStateOf(0) }
+    var saving by remember(appId) { mutableStateOf(false) }
+    var loading by remember(appId) { mutableStateOf(true) }
+    var error by remember(appId) { mutableStateOf<Int?>(null) }
+    var saves by remember(appId) { mutableIntStateOf(0) }
+    // SessionState.running is not snapshot state, so the panel polls it while shown.
+    val sessionRunning by produceState(SessionState.running) {
+        while (true) {
+            value = SessionState.running
+            kotlinx.coroutines.delay(1000)
+        }
+    }
+
+    LaunchedEffect(appId, version) {
+        val savesAtStart = saves
+        val read = withContext(Dispatchers.IO) { SteamInputOverride.current(app, appId) }
+        // A save that finished while this read ran already set the selection; the read may predate it.
+        if (!saving && saves == savesAtStart) selected = read
+        loading = false
+    }
+    var wasRunning by remember(appId) { mutableStateOf(SessionState.running) }
+    LaunchedEffect(sessionRunning) {
+        // Steam may have changed the override while it ran, so every stop reloads it.
+        if (wasRunning && !sessionRunning) {
+            if (error == R.string.edit_steam_input_running) error = null
+            loading = true
+            version++
+        }
+        wasRunning = sessionRunning
+    }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, appId) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && !saving) {
+                loading = true
+                version++
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+
+    val choices = listOf(
+        SteamInputOverride.Mode.DEFAULT to R.string.edit_steam_input_default,
+        SteamInputOverride.Mode.ENABLED to R.string.edit_steam_input_enable,
+        SteamInputOverride.Mode.DISABLED to R.string.edit_steam_input_disable,
+    )
+    Column(Modifier.fillMaxWidth().tabPanel(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            stringResource(R.string.edit_steam_input_override),
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = colors.onSurfaceVariant,
+            modifier = Modifier.padding(start = 4.dp, bottom = 2.dp),
+        )
+        choices.forEach { (mode, label) ->
+            MenuItem(
+                stringResource(label),
+                checked = selected == mode,
+                enabled = selected != null && !saving && !loading && !sessionRunning && selected != mode,
+            ) {
+                val before = selected ?: return@MenuItem
+                saving = true
+                scope.launch {
+                    try {
+                        val saved = withContext(Dispatchers.IO) { SteamInputOverride.set(app, appId, mode, before) }
+                        error = when (saved) {
+                            SteamInputOverride.Saved.YES -> null
+                            SteamInputOverride.Saved.NO -> R.string.edit_steam_input_not_saved
+                            SteamInputOverride.Saved.RUNNING -> R.string.edit_steam_input_running
+                        }
+                        if (saved == SteamInputOverride.Saved.YES) {
+                            saves++
+                            selected = mode
+                        } else version++
+                    } finally {
+                        saving = false
+                    }
+                }
+            }
+        }
+        val message = error ?: when {
+            sessionRunning -> R.string.edit_steam_input_running
+            selected == null && !loading -> R.string.edit_steam_input_unavailable
+            else -> R.string.edit_steam_input_hint
+        }
+        Text(
+            stringResource(message),
+            fontSize = 12.sp,
+            color = if (error == null) colors.onSurfaceVariant else colors.error,
+            modifier = Modifier.padding(start = 4.dp),
+        )
     }
 }
 
@@ -363,12 +487,18 @@ internal fun AddedGameEditor(
     var version by remember { mutableIntStateOf(0) }
     var game by remember { mutableStateOf<AddedGames.Game?>(null) }
     var arts by remember { mutableStateOf<List<AddedGameArt.SlotState>>(emptyList()) }
+    // Read once, here: this list is the newest, and every edit saves it.
+    var trainers by remember { mutableStateOf(Trainers.load(app, folder)) }
+    var trainerOpen by remember { mutableStateOf<String?>(null) }
+    var trainerField by remember { mutableStateOf<String?>(null) }
+    var trainerAdd by rememberSaveable { mutableStateOf(false) }
+    var replaceTarget by rememberSaveable { mutableStateOf<String?>(null) }
     var ranked by remember { mutableStateOf<List<File>?>(null) }
     var targetOpen by remember { mutableStateOf(request.openTarget) }
     var armed by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<String?>(null) }
-    var otherExe by remember { mutableStateOf(false) }
-    var artSlot by remember { mutableStateOf<AddedGameArt.Slot?>(null) }
+    var otherExe by rememberSaveable { mutableStateOf(false) }
+    var artSlot by rememberSaveable { mutableStateOf<AddedGameArt.Slot?>(null) }
     var logoOpen by remember { mutableStateOf(false) }
     val artTarget = remember(game?.appId) { game?.let { ArtTarget.of(it) } }
     val position = rememberLogoPosition(artTarget, version)
@@ -435,6 +565,16 @@ internal fun AddedGameEditor(
             }
             val launch = g?.launchOptions ?: preview.launchOptions
             FieldRow(stringResource(R.string.edit_launch_options), onClick = { editing = "launch" }) { ValueText(launch.ifEmpty { "—" }, muted = launch.isEmpty()) }
+            Text(stringResource(R.string.trainer_title), fontSize = 12.sp, color = colors.onSurfaceVariant, modifier = Modifier.padding(start = 4.dp, top = 8.dp))
+            for (trainer in trainers) key(trainer.exe) {
+                FieldRow(File(trainer.exe).name, onClick = { if (g != null) trainerOpen = trainer.exe }) {
+                    ValueText(
+                        if (trainer.enabled) stringResource(R.string.trainer_delay_value, trainer.delay) else stringResource(R.string.trainer_off),
+                        muted = !trainer.enabled,
+                    )
+                }
+            }
+            PickerRow(Icons.Filled.Add, stringResource(R.string.trainer_add), null, enabled = g != null) { replaceTarget = null; trainerAdd = true }
             Text(stringResource(R.string.edit_artwork), fontSize = 12.sp, color = colors.onSurfaceVariant, modifier = Modifier.padding(start = 4.dp, top = 8.dp))
             for (slot in AddedGameArt.Slot.values()) key(slot) {
                 val state = arts.firstOrNull { it.slot == slot }
@@ -477,6 +617,66 @@ internal fun AddedGameEditor(
             }
         }
     }
+    val updateTrainers: (List<Trainers.Trainer>) -> Unit = { list ->
+        // At once, in the order they were made: the next edit builds on this list.
+        trainers = list
+        AddedGameEdits.setTrainers(app, folder, list)
+    }
+    val openTrainer = trainers.firstOrNull { it.exe == trainerOpen }
+    if (openTrainer != null) {
+        val index = trainers.indexOfFirst { it.exe == openTrainer.exe }
+        TrainerDialog(
+            trainer = openTrainer,
+            canMoveUp = index > 0,
+            canMoveDown = index in 0 until trainers.lastIndex,
+            onClose = { trainerOpen = null },
+            onProgram = { replaceTarget = openTrainer.exe; trainerAdd = true },
+            onArgs = { trainerField = "args" },
+            onDelay = { trainerField = "delay" },
+            onEnabled = { on -> updateTrainers(trainers.map { if (it.exe == openTrainer.exe) it.with(enabled = on) else it }) },
+            onMove = { step ->
+                val to = index + step
+                if (to in trainers.indices) updateTrainers(Trainers.move(trainers, index, to))
+            },
+            onRemove = {
+                updateTrainers(trainers.filterNot { it.exe == openTrainer.exe })
+                trainerOpen = null
+            },
+        )
+    }
+    when (trainerField) {
+        "args" -> openTrainer?.let { trainer ->
+            TextEntryDialog(stringResource(R.string.trainer_args), trainer.args, onDismiss = { trainerField = null }) { value ->
+                updateTrainers(trainers.map { if (it.exe == trainer.exe) it.with(args = value) else it })
+                trainerField = null
+            }
+        }
+        "delay" -> openTrainer?.let { trainer ->
+            TextEntryDialog(stringResource(R.string.trainer_delay), trainer.delay.toString(), onDismiss = { trainerField = null }) { value ->
+                val seconds = value.trim().toIntOrNull()?.coerceIn(0, 600)
+                if (seconds != null) updateTrainers(trainers.map { if (it.exe == trainer.exe) it.with(delay = seconds) else it })
+                trainerField = null
+            }
+        }
+    }
+    if (trainerAdd) ExePickerDialog(
+        stringResource(if (replaceTarget == null) R.string.trainer_add else R.string.trainer_program),
+        start = g.folder,
+        onDismiss = { trainerAdd = false; replaceTarget = null },
+        onPick = { exe ->
+            val target = replaceTarget
+            trainerAdd = false
+            replaceTarget = null
+            scope.launch {
+                val usable = withContext(Dispatchers.IO) { Trainers.usable(app, exe) }
+                if (!usable || trainers.any { it.exe == exe.path }) return@launch
+                updateTrainers(
+                    if (target == null) Trainers.add(trainers, exe)
+                    else trainers.map { if (it.exe == target) it.with(exe = exe.path) else it },
+                )
+            }
+        },
+    )
     if (otherExe) ExePickerDialog(stringResource(R.string.games_pick_exe_title), start = g.folder, onDismiss = { otherExe = false }, onPick = { exe ->
         targetOpen = false
         scope.launch {
@@ -493,6 +693,45 @@ internal fun AddedGameEditor(
     val logoTarget = artTarget
     val loaded = position
     if (logoOpen && logoTarget != null && loaded != null) LogoPositionHost(logoTarget, arts, loaded, onBack = { logoOpen = false }, onCloseAll = { logoOpen = false; close() }) { version++; onChanged() }
+}
+
+@Composable
+private fun TrainerDialog(
+    trainer: Trainers.Trainer, canMoveUp: Boolean, canMoveDown: Boolean,
+    onClose: () -> Unit, onProgram: () -> Unit, onArgs: () -> Unit, onDelay: () -> Unit,
+    onEnabled: (Boolean) -> Unit, onMove: (Int) -> Unit, onRemove: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val shown = rememberShown(onClose)
+    val close = { shown.targetState = false }
+    var armed by remember(trainer.exe) { mutableStateOf(false) }
+    AppDialog(shown, close, "trainer", wide = false, maxWidth = 460.dp) {
+        DialogTitleRow(File(trainer.exe).name, onClose = close)
+        Column(
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+        ) {
+            FieldRow(stringResource(R.string.trainer_program), onClick = onProgram) { ValueText(File(trainer.exe).name) }
+            FieldRow(stringResource(R.string.trainer_args), onClick = onArgs) {
+                ValueText(trainer.args.ifEmpty { "—" }, muted = trainer.args.isEmpty())
+            }
+            FieldRow(stringResource(R.string.trainer_delay), onClick = onDelay) {
+                ValueText(stringResource(R.string.trainer_delay_value, trainer.delay))
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+            ) {
+                Text(stringResource(R.string.trainer_enabled), fontSize = 14.sp, color = colors.onBackground, modifier = Modifier.weight(1f))
+                ToggleSwitch(trainer.enabled, label = stringResource(R.string.trainer_enabled), onChange = onEnabled)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                SecondaryButton(stringResource(R.string.trainer_move_up), enabled = canMoveUp, compact = true, modifier = Modifier.weight(1f)) { onMove(-1) }
+                SecondaryButton(stringResource(R.string.trainer_move_down), enabled = canMoveDown, compact = true, modifier = Modifier.weight(1f)) { onMove(1) }
+            }
+            RemoveRow(armed, R.string.trainer_remove, R.string.trainer_remove_confirm) { if (!armed) armed = true else onRemove() }
+        }
+    }
 }
 
 private fun hostPath(context: android.content.Context, game: AddedGames.Game): String {
@@ -513,7 +752,9 @@ private fun ValueText(text: String, muted: Boolean = false) {
 }
 
 @Composable
-private fun RemoveRow(armed: Boolean, onClick: () -> Unit) {
+private fun RemoveRow(
+    armed: Boolean, label: Int = R.string.edit_remove, confirm: Int = R.string.mode_added_remove_confirm, onClick: () -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
     val src = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
     val hot = rememberHot(src)
@@ -527,7 +768,7 @@ private fun RemoveRow(armed: Boolean, onClick: () -> Unit) {
             .padding(horizontal = 12.dp, vertical = 10.dp),
     ) {
         Text(
-            stringResource(if (armed) R.string.mode_added_remove_confirm else R.string.edit_remove),
+            stringResource(if (armed) confirm else label),
             fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = colors.error,
         )
     }
@@ -567,7 +808,7 @@ private fun ArtChooserDialog(
     val back = { shown.targetState = false }
     var options by remember { mutableStateOf<List<AddedGameArt.Option>?>(null) }
     var sgdb by remember { mutableStateOf(SteamGridDb.Status.OK) }
-    var picking by remember { mutableStateOf(false) }
+    var picking by rememberSaveable { mutableStateOf(false) }
     var searching by remember { mutableStateOf(false) }
     val chosenRef = remember(current) { target.chosenRef(app, slot) }
     LaunchedEffect(slot) {

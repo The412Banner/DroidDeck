@@ -105,14 +105,9 @@ object WinComponents {
     const val VCREDIST_ARM64 = "vcredist2022_arm64"
 
     internal fun builtInArm64Runtime(): Component {
-        fun value(view: String, name: String, type: String, data: String) = Step("set_register_key", JSONObject()
-            .put("action", "set_register_key").put("key", "HKLM\\Software\\${view}Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\arm64")
-            .put("value", name).put("type", type).put("data", data))
-        val steps = listOf("", "Wow6432Node\\").flatMap { view ->
-            listOf(value(view, "Installed", "REG_DWORD", "1"), value(view, "Major", "REG_DWORD", "14"), value(view, "Minor", "REG_DWORD", "44"),
-                value(view, "Bld", "REG_DWORD", "35211"), value(view, "Rbld", "REG_DWORD", "0"), value(view, "Version", "REG_SZ", "v14.44.35211.00"))
-        }
-        return Component(VCREDIST_ARM64, "Microsoft Visual C++ 2015-2022 ARM64 runtime 14.44.35211 (registry entries only)", "Microsoft", "ready", emptyList(), steps)
+        val install = Step("install_exe", JSONObject().put("action", "install_exe").put("file_name", "VC_redist.arm64.exe")
+            .put("url", "https://aka.ms/vs/17/release/vc_redist.arm64.exe"))
+        return Component(VCREDIST_ARM64, "Microsoft Visual C++ 2015-2022 Redistributable (arm64)", "Microsoft", "ready", emptyList(), listOf(install), revision = 2)
     }
 
     private fun parse(body: String): List<Component>? {
@@ -399,17 +394,20 @@ object WinComponents {
         if (archive != null) {
             val archiveName = archive.optString("name")
             val url = c.snapshot.substringBeforeLast('/') + "/" + archiveName
-            val file = File(work, "${c.name}.files.tar.xz")
             val sha = archive.optString("sha256").takeIf { it.matches(Regex("(?i)[0-9a-f]{64}")) }
-            if (!Downloader.downloadFile(url, file, false, sha) { f -> onProgress(Progress(c.name, archiveName, Phase.DOWNLOAD, if (f < 0) -1 else Math.round(f * 100f))) }) {
+            // With a known checksum the partial file outlives this attempt, so the next one continues it.
+            val file = if (sha == null) File(work, "${c.name}.files.tar.xz")
+                else File(File(context.cacheDir, "wincomponents-partial").apply { mkdirs(); Downloader.sweepAbandoned(this) }, "$sha.files.tar.xz")
+            if (!Downloader.downloadFile(url, file, sha != null, sha) { f -> onProgress(Progress(c.name, archiveName, Phase.DOWNLOAD, if (f < 0) -1 else Math.round(f * 100f))) }) {
                 return null to "download failed: $archiveName"
             }
             archive.optString("sha256").takeIf { it.length == 64 }?.let { sha ->
                 if (!digest(file, "SHA-256").equals(sha, ignoreCase = true)) return null to "checksum mismatch: $archiveName"
             }
             onProgress(Progress(c.name, "unpacking $archiveName", Phase.INSTALL, -1))
-            if (!extract(file, staging)) return null to "could not unpack $archiveName"
+            val unpacked = extract(file, staging)
             file.delete()
+            if (!unpacked) return null to "could not unpack $archiveName"
             placed = drive.walkTopDown().count { it.isFile }
         } else {
             val step = c.steps.firstOrNull { it.action in INSTALLER_STEPS && it.str("url").startsWith("https://") }
@@ -664,7 +662,8 @@ object WinComponents {
     fun publish(context: Context, text: String? = null) {
         val body = text ?: runCatching { AtomicFile(File(context.filesDir, SELECTION)).readFully().toString(Charsets.UTF_8) }.getOrNull() ?: return
         val root = LinuxRuntime.rootDir(context)
-        if (root.isDirectory) write(File(root, GUEST_SELECTION), body)
+        val guest = File(root, GUEST_SELECTION)
+        if (root.isDirectory && runCatching { guest.readText() }.getOrNull() != body) write(guest, body)
     }
 
     private fun write(file: File, text: String) {

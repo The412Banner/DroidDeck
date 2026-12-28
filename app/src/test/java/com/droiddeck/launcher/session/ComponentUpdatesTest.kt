@@ -121,6 +121,69 @@ class ComponentUpdatesTest {
 
     private val trial = ComponentUpdates.Trial("new.wcp", ComponentUpdates.ORIGINAL, "2026-11-05 12:00:00", emptyMap(), emptyMap())
 
+    @Test fun aTrialAlreadyStartedAtTheFallbackBoundaryStillCounts() {
+      val context = ApplicationProvider.getApplicationContext<Context>()
+      val state = JSONObject()
+      val console = File(ComponentsManager.steamLogs(context), "console_log.txt")
+      console.parentFile.mkdirs()
+      val previous = run("100", "2026-11-05 13:00:00", 4)
+      val fallback = previous.copy(app = "200")
+      fun added(launch: ComponentUpdates.Launch) =
+        "[${launch.start}] Game process added : AppID ${launch.app} \"/compatibilitytools.d/${launch.tool}/proton\"\n"
+      console.writeText(added(previous))
+      ComponentUpdater.recordFallbacks(context, state, setOf(previous.tool to "fex"))
+      console.appendText(added(fallback))
+      ComponentUpdater.recordFallbacks(context, state, emptySet())
+      val history = state.getJSONObject("trialFallbacks")
+      assertFalse(ComponentUpdater.usedFallback(context, history, "fex", previous))
+      assertTrue(ComponentUpdater.usedFallback(context, history, "fex", fallback))
+      assertFalse(ComponentUpdater.usedFallback(context, history, "fex", previous.copy(app = "300")))
+    }
+
+    @Test fun aSameSecondRetryUsesTheFallbackButTheFirstLaunchStillCounts() {
+      val context = ApplicationProvider.getApplicationContext<Context>()
+      val console = File(ComponentsManager.steamLogs(context), "console_log.txt")
+      console.parentFile!!.mkdirs()
+      val tool = "DroidDeck-Proton 11-12.1"
+      val date = "[2026-11-05 13:00:00]"
+      val added = "$date Game process added : AppID 100 \"/compatibilitytools.d/$tool/proton\""
+      val removed = "$date Game process removed: AppID 100 \"x\", ProcID 999\r\n"
+      for (pid in listOf(true, false)) {
+        val state = JSONObject()
+        fun start(number: Int) = added + (if (pid) ", ProcID $number, IP 0.0.0.0:0" else "") + "\r\n"
+        console.writeText(start(123) + removed)
+        ComponentUpdater.recordFallbacks(context, state, setOf(tool to "fex"))
+        console.appendText(start(456) + removed)
+        ComponentUpdater.recordFallbacks(context, state, emptySet())
+        console.appendText(start(789) + removed)
+        val history = state.getJSONObject("trialFallbacks")
+        val actual = ComponentUpdates.launches(console.readLines().asSequence(), "")
+        assertEquals(listOf(false, true, false), actual.map { ComponentUpdater.usedFallback(context, history, "fex", it) })
+      }
+    }
+
+    @Test fun aFallbackBootCannotClearTrialFailuresEvenAfterRepair() {
+      val context = ApplicationProvider.getApplicationContext<Context>()
+      val state = JSONObject()
+      val console = File(ComponentsManager.steamLogs(context), "console_log.txt")
+      console.parentFile.mkdirs()
+      val before = run("100", "2026-11-05 13:00:00", 4)
+      val fallback = run("100", "2026-11-05 13:03:00", 600)
+      val after = run("100", "2026-11-05 13:20:00", 4)
+      console.writeText("[2026-11-05 13:01:00] before fallback")
+      ComponentUpdater.recordFallbacks(context, state, setOf(before.tool to "fex"))
+      val active = state.getJSONObject("trialFallbacks")
+      assertTrue(ComponentUpdater.usedFallback(context, active, "fex", fallback))
+      assertFalse(ComponentUpdater.usedFallback(context, active, "dxvk", fallback))
+      assertFalse(ComponentUpdater.usedFallback(context, active, "fex", fallback.copy(tool = "other")))
+      console.writeText("[2026-11-05 13:14:00] after fallback")
+      ComponentUpdater.recordFallbacks(context, state, emptySet())
+      val history = state.getJSONObject("trialFallbacks")
+      val eligible = listOf(before, fallback, after).filterNot { ComponentUpdater.usedFallback(context, history, "fex", it) }
+      assertEquals(listOf(before, after), eligible)
+      assertTrue(ComponentUpdates.judge(trial.copy(booted = mapOf("100" to trial.previous)), eligible).rollBack)
+    }
+
     @Test fun aGameThatBootedOnThePreviousBuildAndTwiceFailsOnTheNewOneRollsTheLineBack() {
         val verdict = ComponentUpdates.judge(trial, listOf(
             run("100", "2026-11-05 10:00:00", 900),
@@ -172,6 +235,18 @@ class ComponentUpdatesTest {
         assertNull(ComponentsManager.arm64ec(context, proton, "dxvk"))
     }
 
+    @Test fun anIncompatibleRedownloadIsRejectedAndAFailedOneIsNot() {
+        val ls = JSONObject()
+        val old = "DD-dxvk-3.1.1+188-nightly.wcp"
+        assertNull(ComponentUpdater.redownload(ls, old) { throw java.io.IOException("offline") })
+        assertNull(ls.optJSONArray("bad"))
+
+        assertEquals(false, ComponentUpdater.redownload(ls, old) { false })
+        assertEquals(old, ls.getJSONArray("bad").getString(0))
+        val next = ComponentUpdates.pick(catalog, ComponentUpdates.line("dxvk", false), setOf(old))
+        assertEquals("DD-dxvk-3.1.1+190-nightly.wcp", next?.file)
+    }
+
     @Test fun aFailedSaveKeepsTheLastGoodStateAndTheNextSaveReplacesItWhole() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val dir = File(context.filesDir, "components").apply { mkdirs() }
@@ -202,6 +277,497 @@ class ComponentUpdatesTest {
         assertTrue(ComponentUpdater.rollingBack(JSONObject().put("restore", JSONObject().put("proton", "DD-dxvk-2.5.wcp"))))
         assertTrue(ComponentUpdater.rollingBack(JSONObject().put("pendingNote", "rolled back")))
         assertFalse(ComponentUpdater.rollingBack(JSONObject().put("restore", JSONObject()).put("current", "DD-dxvk-2.4.wcp")))
+    }
+
+    @Test fun choosingAutoAgainOffersARolledBackBuildAgainOnlyForThatComponent() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val updates = File(context.filesDir, "components/updates.json").apply { parentFile?.mkdirs() }
+        val vkd3d = "DD-vkd3d-proton-arm64ec-3.1+30-nightly.wcp"
+        val dxvk = "DD-dxvk-arm64ec-3.1.1+188-nightly.wcp"
+        fun rolledBack(file: String) = JSONObject().put("current", "").put("previous", "").put("note", "rolled back")
+            .put("bad", JSONArray().put(file)).put("booted", JSONObject().put("1", ""))
+        updates.writeText(JSONObject().put("lines", JSONObject()
+            .put("vkd3d-arm64ec", rolledBack(vkd3d)).put("dxvk-arm64ec", rolledBack(dxvk))).toString())
+        fun line(key: String) = JSONObject(updates.readText()).getJSONObject("lines").getJSONObject(key)
+        fun picked(comp: String) = line("$comp-arm64ec").optJSONArray("bad").let { bad ->
+            ComponentUpdates.pick(catalog, ComponentUpdates.line(comp, true), (0 until (bad?.length() ?: 0)).map { bad!!.getString(it) }.toSet())?.file
+        }
+        assertNull(picked("vkd3d"))
+        SessionPrefs.startAutoTakeOver(context, "vkd3d")
+        ComponentUpdater.retry(context, "vkd3d")
+        assertEquals(vkd3d, picked("vkd3d"))
+        assertFalse(line("vkd3d-arm64ec").has("note"))
+        assertTrue(line("vkd3d-arm64ec").getJSONObject("booted").has("1"))
+        assertNull(picked("dxvk"))
+        assertEquals("rolled back", line("dxvk-arm64ec").getString("note"))
+    }
+
+    @Test fun choosingAutoAgainForFexCoversBothItsWindowsAndLinuxBuilds() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val updates = File(context.filesDir, "components/updates.json").apply { parentFile?.mkdirs() }
+        fun rolledBack(build: String) = JSONObject().put("current", "").put("note", "rolled back").put("bad", JSONArray().put(build))
+        updates.writeText(JSONObject().put("fexLinux", rolledBack("2611-r3"))
+            .put("lines", JSONObject().put("fex", rolledBack("DD-FEXCore-2611+3-nightly.wcp")).put("dxvk", rolledBack("DD-dxvk-3.1.1+190-nightly.wcp"))).toString())
+        SessionPrefs.setFexChoice(context, FexCatalog.Choice(FexCatalog.PAIR, pair = "fex-2612-r24"))
+        ComponentUpdater.retry(context, "fex")
+        assertTrue(JSONObject(updates.readText()).getJSONObject("fexLinux").has("bad"))
+        SessionPrefs.setFexChoice(context, FexCatalog.Choice(FexCatalog.AUTO, pair = "fex-2612-r24"))
+        assertTrue(SessionPrefs.takeOverPending(context, "fex"))
+        ComponentUpdater.retry(context, "fex")
+        assertFalse(SessionPrefs.takeOverPending(context, "fex"))
+        val state = JSONObject(updates.readText())
+        assertFalse(state.getJSONObject("fexLinux").has("bad"))
+        assertFalse(state.getJSONObject("lines").getJSONObject("fex").has("bad"))
+        assertTrue(state.getJSONObject("lines").getJSONObject("dxvk").has("bad"))
+    }
+
+    private inner class Vkd3dProtons(vararg val dirs: String) {
+        val context: Context = ApplicationProvider.getApplicationContext()
+        val auto = "DD-vkd3d-proton-3.1+30-nightly.wcp"
+        val older = "DD-vkd3d-proton-3.1+25-nightly.wcp"
+        private val dll = "files/lib/wine/vkd3d-proton/aarch64-windows/d3d12.dll"
+        private val updates = File(context.filesDir, "components/updates.json").apply { parentFile?.mkdirs() }
+
+        init {
+            for (dir in dirs) {
+                fexProton(context, dir, "shipped")
+                File(fexTool(context, dir), dll).apply { parentFile?.mkdirs() }.writeText("original")
+            }
+            store(auto)
+            val flavors = JSONObject()
+            for (p in ComponentsManager.protons(context)) flavors.put("${p.id}|${p.version}", JSONObject().put("vkd3d", false))
+            updates.writeText(JSONObject().put("flavors", flavors).put("lines", JSONObject().put("vkd3d", JSONObject()
+                .put("current", auto).put("previous", ComponentUpdates.ORIGINAL).put("owned", JSONArray().put(auto)))).toString())
+            SessionPrefs.setComponentMode(context, "vkd3d", ComponentUpdates.AUTO)
+            ComponentUpdater.ensure(context, false)
+            for (dir in dirs) assertEquals(auto, installed(dir))
+        }
+
+        private fun store(name: String) = wcp(context, name, mapOf(
+            "profile.json" to JSONObject().put("type", "VKD3D-Linux").put("versionName", name.removeSuffix(".wcp")).toString().toByteArray(),
+            dll to name.toByteArray()))
+
+        fun id(dir: String) = ComponentsManager.protons(context).first { it.dir.name == dir }.id
+
+        fun installed(dir: String = dirs.first()): String = File(fexTool(context, dir), dll).readText()
+
+        fun auto() {
+            SessionPrefs.startAutoTakeOver(context, "vkd3d")
+            ComponentUpdater.retry(context, "vkd3d")
+            ComponentUpdater.ensure(context, false)
+        }
+
+        fun manual() {
+            SessionPrefs.setComponentMode(context, "vkd3d", ComponentUpdates.MANUAL)
+            ComponentUpdater.returnPicks(context, "vkd3d")
+            ComponentUpdater.ensure(context, false)
+        }
+
+        fun pick(file: String, dir: String = dirs.first()) {
+            store(file)
+            ComponentsManager.chooseByHand(context, id(dir), "vkd3d") { ComponentsManager.swap(context, id(dir), file) }
+        }
+
+        fun pickOriginal(dir: String = dirs.first()) {
+            val proton = ComponentsManager.protons(context).first { it.dir.name == dir }
+            ComponentsManager.chooseByHand(context, proton.id, "vkd3d") { ComponentsManager.restore(context, proton.id, "vkd3d", ComponentsManager.safeName(proton.version)) }
+        }
+    }
+
+    @Test fun autoUsesItsOwnBuildAndManualBringsThePickedOneBackOnEachProton() {
+        val first = "DroidDeck-Proton-11-12.8"
+        val second = "DroidDeck-Proton-11-12.7"
+        val on = Vkd3dProtons(first, second)
+        on.manual()
+        on.pick(on.older)
+        repeat(2) {
+            on.auto()
+            assertEquals(on.auto, on.installed(first))
+            assertEquals(on.auto, on.installed(second))
+            assertTrue(ComponentsManager.isStored(on.context, on.older))
+            on.manual()
+            assertEquals(on.older, on.installed(first))
+            assertEquals(on.auto, on.installed(second))
+        }
+    }
+
+    @Test fun theOriginalChosenInManualComesBackToo() {
+        val dir = "DroidDeck-Proton-11-12.8"
+        val on = Vkd3dProtons(dir)
+        on.manual()
+        on.pickOriginal()
+        assertEquals("original", on.installed())
+        on.auto()
+        assertEquals(on.auto, on.installed())
+        on.manual()
+        assertEquals("original", on.installed())
+    }
+
+    @Test fun manualKeepsAutosBuildWhenNothingWasPickedOrThePickIsGone() {
+        val on = Vkd3dProtons("DroidDeck-Proton-11-12.8")
+        on.manual()
+        assertEquals(on.auto, on.installed())
+        on.pick(on.older)
+        on.auto()
+        ComponentsManager.deletePackage(on.context, on.older)
+        on.manual()
+        assertEquals(on.auto, on.installed())
+    }
+
+    @Test fun repeatedAndOutOfOrderSwitchesNeverLoseThePick() {
+        val on = Vkd3dProtons("DroidDeck-Proton-11-12.8")
+        on.manual()
+        on.pick(on.older)
+        ComponentUpdater.retry(on.context, "vkd3d")
+        assertEquals(on.older, on.installed())
+        on.auto()
+        ComponentUpdater.retry(on.context, "vkd3d")
+        ComponentUpdater.returnPicks(on.context, "vkd3d")
+        assertEquals(on.auto, on.installed())
+        on.manual()
+        assertEquals(on.older, on.installed())
+    }
+
+    @Test fun switchesWhileTheProtonIsInUseEndUpOnTheLastChoice() {
+        val on = Vkd3dProtons("DroidDeck-Proton-11-12.8")
+        on.manual()
+        on.pick(on.older)
+        SessionState.savingSnapshot = true
+        try {
+            on.auto()
+            assertEquals(on.older, on.installed())
+            on.manual()
+            assertTrue(ComponentsManager.queuedChoices(on.context).values.all { it.isEmpty() })
+            on.auto()
+        } finally {
+            SessionState.savingSnapshot = false
+        }
+        ComponentsManager.applyQueued(on.context)
+        assertEquals(on.auto, on.installed())
+        SessionState.savingSnapshot = true
+        try {
+            on.manual()
+            on.auto()
+        } finally {
+            SessionState.savingSnapshot = false
+        }
+        ComponentsManager.applyQueued(on.context)
+        assertEquals(on.auto, on.installed())
+        on.manual()
+        assertEquals(on.older, on.installed())
+    }
+
+    @Test fun aPickFollowsTheBuildThatReplacesItsProton() {
+        val old = "DroidDeck-Proton-11-12.7"
+        val new = "DroidDeck-Proton-11-12.8"
+        val on = Vkd3dProtons(old, new)
+        on.manual()
+        on.pick(on.older, old)
+        on.pick(on.older, new)
+        on.auto()
+        val updates = File(on.context.filesDir, "components/updates.json")
+        updates.writeText(JSONObject(updates.readText()).apply { getJSONObject("picks").getJSONObject("vkd3d").remove(on.id(new)) }.toString())
+        ComponentUpdater.carryPicks(on.context, old, new)
+        on.manual()
+        assertEquals(on.older, on.installed(new))
+    }
+
+    private fun <T> whileInUse(block: () -> T): T {
+        SessionState.savingSnapshot = true
+        return try { block() } finally { SessionState.savingSnapshot = false }
+    }
+
+    private fun <T> whilePicksCannotBeSaved(context: Context, block: () -> T): T {
+        val blocker = File(context.filesDir, "components/updates.json.new/held").apply { assertTrue(mkdirs()) }
+        return try { block() } finally { assertTrue(blocker.delete() && blocker.parentFile!!.delete()) }
+    }
+
+    @Test fun aQueuedPickSurvivesWhenAutoCannotSaveIt() {
+        val on = Vkd3dProtons("DroidDeck-Proton-11-12.8")
+        on.manual()
+        whileInUse { on.pick(on.older) }
+        SessionPrefs.startAutoTakeOver(on.context, "vkd3d")
+        assertFalse(whilePicksCannotBeSaved(on.context) { ComponentUpdater.retry(on.context, "vkd3d") })
+        assertEquals(ComponentUpdates.MANUAL, SessionPrefs.componentMode(on.context, "vkd3d"))
+        assertEquals(on.older, ComponentsManager.queuedChoices(on.context).values.single().getValue("vkd3d").file)
+        whileInUse { on.auto() }
+        ComponentsManager.applyQueued(on.context)
+        assertEquals(on.auto, on.installed())
+        on.manual()
+        assertEquals(on.older, on.installed())
+    }
+
+    @Test fun aQueuedPickComesBackWhenOnlyTheLastSaveOfTheTakeOverFails() {
+        val on = Vkd3dProtons("DroidDeck-Proton-11-12.8")
+        on.manual()
+        whileInUse { on.pick(on.older) }
+        SessionPrefs.startAutoTakeOver(on.context, "vkd3d")
+        val updates = File(on.context.filesDir, "components/updates.json")
+        val blocker = File(on.context.filesDir, "components/updates.json.new/held")
+        val failsAfterPicks = object : android.content.ContextWrapper(on.context) {
+            override fun getFilesDir(): File = super.getFilesDir().also {
+                if (updates.isFile && JSONObject(updates.readText()).optJSONObject("picks")?.has("vkd3d") == true) blocker.mkdirs()
+            }
+        }
+        try {
+            assertFalse(ComponentUpdater.retry(failsAfterPicks, "vkd3d"))
+        } finally {
+            assertTrue(blocker.delete() && blocker.parentFile!!.delete())
+        }
+        assertEquals(ComponentUpdates.MANUAL, SessionPrefs.componentMode(on.context, "vkd3d"))
+        ComponentsManager.applyQueued(on.context)
+        assertEquals(on.older, on.installed())
+    }
+
+    @Test fun choosingAutoAgainWhileItTakesOverKeepsTheHandPick() {
+        val on = Vkd3dProtons("DroidDeck-Proton-11-12.8")
+        on.manual()
+        on.pick(on.older)
+        SessionPrefs.startAutoTakeOver(on.context, "vkd3d")
+        SessionPrefs.setComponentMode(on.context, "vkd3d", ComponentUpdates.AUTO)
+        assertTrue(SessionPrefs.takeOverPending(on.context, "vkd3d"))
+        assertTrue(ComponentUpdater.retry(on.context, "vkd3d"))
+        ComponentUpdater.ensure(on.context, false)
+        assertEquals(on.auto, on.installed())
+        on.manual()
+        assertEquals(on.older, on.installed())
+        SessionPrefs.startAutoTakeOver(on.context, "vkd3d")
+        SessionPrefs.setComponentMode(on.context, "vkd3d", ComponentUpdates.MANUAL)
+        assertFalse(SessionPrefs.takeOverPending(on.context, "vkd3d"))
+    }
+
+    @Test fun aFinishedTakeOverLeavesANewerRequestPending() {
+        val on = Vkd3dProtons("DroidDeck-Proton-11-12.8")
+        on.manual()
+        on.pick(on.older)
+        SessionPrefs.startAutoTakeOver(on.context, "vkd3d")
+        val first = SessionPrefs.takeOverRequest(on.context, "vkd3d")!!
+        SessionPrefs.setComponentMode(on.context, "vkd3d", ComponentUpdates.MANUAL)
+        SessionPrefs.startAutoTakeOver(on.context, "vkd3d")
+        SessionPrefs.endTakeOver(on.context, "vkd3d", first)
+        assertFalse(SessionPrefs.abandonTakeOver(on.context, "vkd3d", first))
+        assertEquals(ComponentUpdates.AUTO, SessionPrefs.componentMode(on.context, "vkd3d"))
+        assertTrue(SessionPrefs.takeOverPending(on.context, "vkd3d"))
+        assertTrue(ComponentUpdater.retry(on.context, "vkd3d"))
+        assertFalse(SessionPrefs.takeOverPending(on.context, "vkd3d"))
+        ComponentUpdater.ensure(on.context, false)
+        assertEquals(on.auto, on.installed())
+    }
+
+    @Test fun aBuildQueuedRightAfterChoosingManualWinsOverTheSavedPick() {
+        val newer = "DD-vkd3d-proton-3.1+28-nightly.wcp"
+        val on = Vkd3dProtons("DroidDeck-Proton-11-12.8")
+        on.manual()
+        on.pick(on.older)
+        on.auto()
+        SessionPrefs.setComponentMode(on.context, "vkd3d", ComponentUpdates.MANUAL)
+        whileInUse {
+            on.pick(newer)
+            ComponentUpdater.returnPicks(on.context, "vkd3d")
+        }
+        ComponentsManager.applyQueued(on.context)
+        assertEquals(newer, on.installed())
+    }
+
+    @Test fun autosBuildChosenByHandRightAfterChoosingManualIsAPickToo() {
+        val on = Vkd3dProtons("DroidDeck-Proton-11-12.8")
+        on.manual()
+        on.pick(on.older)
+        on.auto()
+        SessionPrefs.setComponentMode(on.context, "vkd3d", ComponentUpdates.MANUAL)
+        on.pick(on.auto)
+        ComponentUpdater.returnPicks(on.context, "vkd3d")
+        assertEquals(on.auto, on.installed())
+        repeat(2) {
+            on.auto()
+            val picks = JSONObject(File(on.context.filesDir, "components/updates.json").readText()).getJSONObject("picks").getJSONObject("vkd3d")
+            assertEquals(on.auto, picks.getString(on.id("DroidDeck-Proton-11-12.8")))
+            on.manual()
+            assertEquals(on.auto, on.installed())
+        }
+    }
+
+    @Test fun aBuildPutInByAutoIsNoLongerAHandPick() {
+        val on = Vkd3dProtons("DroidDeck-Proton-11-12.8")
+        val id = on.id("DroidDeck-Proton-11-12.8")
+        on.manual()
+        on.pick(on.older)
+        assertTrue(ComponentsManager.chosenByHand(on.context, id, "vkd3d"))
+        ComponentsManager.swap(on.context, id, on.auto, auto = true)
+        assertFalse(ComponentsManager.chosenByHand(on.context, id, "vkd3d"))
+        on.pickOriginal()
+        assertTrue(ComponentsManager.chosenByHand(on.context, id, "vkd3d"))
+        ComponentsManager.undoAutoChoice(on.context, id, "vkd3d")
+        assertTrue(ComponentsManager.chosenByHand(on.context, id, "vkd3d"))
+    }
+
+    @Test fun theOriginalStaysWhenAutoCannotRememberIt() {
+        val on = Vkd3dProtons("DroidDeck-Proton-11-12.8")
+        on.manual()
+        on.pickOriginal()
+        SessionPrefs.startAutoTakeOver(on.context, "vkd3d")
+        assertFalse(whilePicksCannotBeSaved(on.context) { ComponentUpdater.retry(on.context, "vkd3d") })
+        ComponentUpdater.ensure(on.context, false)
+        assertEquals("original", on.installed())
+    }
+
+    @Test fun aCheckBeforeAutoTakesOverRemembersTheOriginalFirst() {
+        val on = Vkd3dProtons("DroidDeck-Proton-11-12.8")
+        on.manual()
+        on.pickOriginal()
+        SessionPrefs.startAutoTakeOver(on.context, "vkd3d")
+        assertFalse(SessionPrefs.autoTakenOver(on.context, "vkd3d"))
+        whilePicksCannotBeSaved(on.context) { ComponentUpdater.ensure(on.context, false) }
+        assertEquals("original", on.installed())
+        assertFalse(SessionPrefs.autoTakenOver(on.context, "vkd3d"))
+        ComponentUpdater.ensure(on.context, false)
+        assertEquals(on.auto, on.installed())
+        assertTrue(SessionPrefs.autoTakenOver(on.context, "vkd3d"))
+        on.manual()
+        assertEquals("original", on.installed())
+    }
+
+    private fun Vkd3dProtons.failTwice(dir: String) {
+        val updates = File(context.filesDir, "components/updates.json")
+        updates.writeText(JSONObject(updates.readText()).apply {
+            getJSONObject("lines").getJSONObject("vkd3d").put("booted", JSONObject().put("440", ComponentUpdates.ORIGINAL)).put("since", "0")
+        }.toString())
+        val tool = "/root/.local/share/Steam/compatibilitytools.d/$dir/proton"
+        File(ComponentsManager.steamLogs(context).apply { mkdirs() }, "console_log.txt").writeText((1..2).joinToString("") { i ->
+            "[2026-12-01 09:0$i:00] Game process added : AppID 440 \"$tool\"\n[2026-12-01 09:0$i:04] Game process removed: AppID 440 \"$tool\"\n"
+        })
+    }
+
+    @Test fun launchesOfAPickedBuildAreNotHeldAgainstAuto() {
+        val picked = "DroidDeck-Proton-11-12.8"
+        val auto = "DroidDeck-Proton-11-12.7"
+        val on = Vkd3dProtons(picked, auto)
+        on.manual()
+        on.pickOriginal(picked)
+        SessionPrefs.startAutoTakeOver(on.context, "vkd3d")
+        on.failTwice(picked)
+        assertTrue(ComponentUpdater.retry(on.context, "vkd3d"))
+        ComponentUpdater.ensure(on.context, false)
+        assertEquals(on.auto, on.installed(picked))
+        assertEquals(on.auto, on.installed(auto))
+    }
+
+    @Test fun noNewBuildReplacesTheOneWaitingToBeJudged() {
+        val on = Vkd3dProtons("DroidDeck-Proton-11-12.8")
+        val updates = File(on.context.filesDir, "components/updates.json")
+        fun checked() = JSONObject(updates.readText()).has("note")
+        on.manual()
+        SessionPrefs.setComponentMode(on.context, "dxvk", ComponentUpdates.AUTO)
+        updates.writeText(JSONObject(updates.readText()).apply { remove("note") }.toString())
+        SessionPrefs.startAutoTakeOver(on.context, "vkd3d")
+        whilePicksCannotBeSaved(on.context) { ComponentUpdater.ensure(on.context, true) }
+        assertFalse(checked())
+        assertTrue(ComponentUpdater.retry(on.context, "vkd3d"))
+        ComponentUpdater.ensure(on.context, true)
+        assertTrue(checked())
+    }
+
+    @Test fun launchesThatFailWhileAutoTakesOverStillRollTheBuildBack() {
+        val dir = "DroidDeck-Proton-11-12.8"
+        val on = Vkd3dProtons(dir)
+        on.manual()
+        SessionPrefs.startAutoTakeOver(on.context, "vkd3d")
+        on.failTwice(dir)
+        whilePicksCannotBeSaved(on.context) { ComponentUpdater.ensure(on.context, false) }
+        assertEquals(on.auto, on.installed())
+        ComponentUpdater.ensure(on.context, false)
+        assertEquals("original", on.installed())
+        assertTrue(ComponentUpdater.retry(on.context, "vkd3d"))
+        ComponentUpdater.ensure(on.context, false)
+        assertEquals("original", on.installed())
+    }
+
+    @Test fun aWorkingLaunchOnTheOriginalCountsWhenAutosFirstBuildFails() {
+        val dir = "DroidDeck-Proton-11-12.8"
+        val on = Vkd3dProtons(dir)
+        val updates = File(on.context.filesDir, "components/updates.json")
+        fun line(change: JSONObject.() -> Unit) = updates.writeText(JSONObject(updates.readText()).apply { getJSONObject("lines").getJSONObject("vkd3d").change() }.toString())
+        val tool = "/root/.local/share/Steam/compatibilitytools.d/$dir/proton"
+        val console = File(ComponentsManager.steamLogs(on.context).apply { mkdirs() }, "console_log.txt")
+        fun run(from: String, to: String) =
+            console.appendText("[2026-12-01 $from] Game process added : AppID 440 \"$tool\"\n[2026-12-01 $to] Game process removed: AppID 440 \"$tool\"\n")
+        on.manual()
+        on.pickOriginal()
+        line { listOf("current", "previous", "applied", "booted", "owned").forEach(::remove) }
+        run("08:00:00", "08:10:00")
+        SessionPrefs.startAutoTakeOver(on.context, "vkd3d")
+        ComponentUpdater.ensure(on.context, false)
+        line { put("current", on.auto).put("previous", ComponentUpdates.ORIGINAL).put("since", "2026-12-01 08:10:00") }
+        ComponentUpdater.ensure(on.context, false)
+        assertEquals(on.auto, on.installed())
+        run("09:01:00", "09:01:04")
+        run("09:02:00", "09:02:04")
+        ComponentUpdater.ensure(on.context, false)
+        assertEquals("original", on.installed())
+    }
+
+    @Test fun theOriginalChosenRightAfterChoosingManualWinsOverTheSavedPick() {
+        val on = Vkd3dProtons("DroidDeck-Proton-11-12.8")
+        for (inUse in listOf(false, true)) {
+            on.manual()
+            on.pick(on.older)
+            on.auto()
+            assertEquals(on.auto, on.installed())
+            SessionPrefs.setComponentMode(on.context, "vkd3d", ComponentUpdates.MANUAL)
+            val choose = { on.pickOriginal(); ComponentUpdater.returnPicks(on.context, "vkd3d") }
+            if (inUse) whileInUse(choose) else choose()
+            ComponentsManager.applyQueued(on.context)
+            assertEquals("original", on.installed())
+        }
+    }
+
+    private fun carryOnto(chosen: Boolean) {
+        val old = "DroidDeck-Proton-11-12.7"
+        val new = "DroidDeck-Proton-11-12.8"
+        val on = Vkd3dProtons(old, new)
+        on.manual()
+        on.pick(on.older, old)
+        val target = ComponentsManager.protons(on.context).first { it.dir.name == new }
+        if (chosen) on.pickOriginal(new) else {
+            ComponentsManager.restore(on.context, target.id, "vkd3d", ComponentsManager.safeName(target.version))
+            val updates = File(on.context.filesDir, "components/updates.json")
+            updates.writeText(JSONObject(updates.readText()).apply {
+                getJSONObject("lines").getJSONObject("vkd3d").getJSONObject("applied").remove(target.id)
+            }.toString())
+        }
+        on.auto()
+        assertEquals(on.auto, on.installed(new))
+        on.manual()
+        assertEquals("original", on.installed(new))
+        on.auto()
+        assertTrue(ComponentUpdater.carryPicks(on.context, old, new))
+        on.manual()
+        assertEquals(if (chosen) "original" else on.older, on.installed(new))
+    }
+
+    @Test fun aCarriedPickReplacesAnUntouchedOriginal() = carryOnto(chosen = false)
+
+    @Test fun aCarriedPickLeavesAChosenOriginal() = carryOnto(chosen = true)
+
+    @Test fun carryingAPickReportsWhenItCannotBeSaved() {
+        val old = "DroidDeck-Proton-11-12.7"
+        val on = Vkd3dProtons(old)
+        on.manual()
+        on.pick(on.older)
+        on.auto()
+        assertFalse(whilePicksCannotBeSaved(on.context) { ComponentUpdater.carryPicks(on.context, old, "DroidDeck-Proton-11-12.8") })
+        assertTrue(ComponentUpdater.carryPicks(on.context, old, "DroidDeck-Proton-11-12.8"))
+    }
+
+    @Test fun choosingAutoAgainLeavesAnUnfinishedRollbackAlone() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val updates = File(context.filesDir, "components/updates.json").apply { parentFile?.mkdirs() }
+        val bad = "DD-vkd3d-proton-arm64ec-3.1+30-nightly.wcp"
+        updates.writeText(JSONObject().put("lines", JSONObject().put("vkd3d-arm64ec", JSONObject()
+            .put("current", "").put("bad", JSONArray().put(bad)).put("restore", JSONObject().put("proton", bad)))).toString())
+        SessionPrefs.startAutoTakeOver(context, "vkd3d")
+        ComponentUpdater.retry(context, "vkd3d")
+        assertTrue(bad in ComponentUpdater.placed(JSONObject(updates.readText())))
     }
 
     @Test fun aRemovedProtonNoLongerHoldsItsLineInARollback() {
@@ -237,6 +803,240 @@ class ComponentUpdatesTest {
         }
         val fex = JSONObject(state.readText()).getJSONObject("lines").getJSONObject("fex")
         assertEquals("DD-FEXCore-2611+2-nightly.wcp", fex.getJSONArray("bad").getString(0))
+    }
+
+    private fun fexCatalog(context: Context) {
+        val releases = "https://github.com/Droid-Deck/DroidDeck-Components/releases/download/"
+        val sha = "0".repeat(64)
+        fun entry(v: String) = JSONObject().put("version", v).put("release", "fex-$v").put("series", "2612.1-$v")
+            .put("linux", JSONObject().put("url", "${releases}fex-$v/fex.tzst").put("sha256", sha).put("size", 1))
+        File(context.filesDir, "fex-catalog.json").writeText(JSONObject().put("release", "fex").put("version", "2612-r24")
+            .put("url", "${releases}fex/fex.tzst").put("sha256", sha)
+            .put("builds", JSONArray().put(entry("2612-r24")).put(entry("2612-r23"))).toString())
+    }
+
+    private fun fexHistory(context: Context, vararg lines: String) =
+        File(com.droiddeck.launcher.runtime.LinuxRuntime.rootDir(context), "usr/local/share/fex-emu").apply { mkdirs() }
+            .resolve(".droiddeck-history").writeText(lines.joinToString("") { "$it\n" })
+
+    private fun fexTrial(context: Context, closes: Int, installed: String = "fex-2612-r24") {
+        fexHistory(context, "2026-12-01 08:00:00 fex-2612-r23", "2026-12-01 10:00:00 $installed")
+        val dir = File(context.filesDir, "components").apply { mkdirs() }
+        File(dir, "updates.json").writeText(JSONObject().put("fexLinux", JSONObject().put("current", "fex-2612-r24")
+            .put("previous", "fex-2612-r23").put("since", "2026-12-01 10:00:00")
+            .put("booted", JSONObject().put("440", "fex-2612-r23"))).toString())
+        val logs = File(SessionPrefs.steamRoot(context, "x86_64"), "logs").apply { mkdirs() }
+        val tool = "/root/.local/share/Steam/compatibilitytools.d/Proton 10.0/proton waitforexitandrun"
+        File(logs, "console_log.txt").writeText((1..closes).joinToString("") { i ->
+            "[2026-12-01 10:0$i:00] Game process added : AppID 440 \"$tool\"\n[2026-12-01 10:0$i:05] Game process removed: AppID 440 \"$tool\"\n"
+        })
+    }
+
+    @Test fun linuxFexAutoFirstPickFallsBackToTheNextBuildWithoutANote() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        fexCatalog(context)
+        ComponentUpdater.ensure(context, false)
+        val ls = JSONObject(File(context.filesDir, "components/updates.json").readText()).getJSONObject("fexLinux")
+        assertEquals("fex-2612-r24", ls.getString("current"))
+        assertEquals("fex-2612-r23", ls.getString("previous"))
+        assertFalse(ls.has("note"))
+        assertEquals("fex-2612-r24", ComponentUpdater.fexLinux(context)!!.build.tag)
+    }
+
+    @Test fun linuxFexTrialNeverFallsBackToABuildMissingFromTheCatalog() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        fexCatalog(context)
+        fexHistory(context, "2026-12-01 08:00:00 fex-2610-r5")
+        ComponentUpdater.ensure(context, false)
+        val ls = JSONObject(File(context.filesDir, "components/updates.json").readText()).getJSONObject("fexLinux")
+        assertEquals("fex-2612-r24", ls.getString("current"))
+        assertEquals("fex-2612-r23", ls.getString("previous"))
+        assertEquals("fex-2612-r23", ComponentUpdater.fexLinux(context)!!.previous!!.tag)
+    }
+
+    @Test fun linuxFexFirstTrialKeepsTheBootsOfTheInstalledBuild() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        fexCatalog(context)
+        fexHistory(context, "2026-12-01 08:00:00 fex-2612-r23")
+        val logs = File(SessionPrefs.steamRoot(context, "x86_64"), "logs").apply { mkdirs() }
+        val tool = "/root/.local/share/Steam/compatibilitytools.d/Proton 10.0/proton waitforexitandrun"
+        File(logs, "console_log.txt").writeText("[2026-12-01 09:00:00] Game process added : AppID 440 \"$tool\"\n[2026-12-01 09:05:00] Game process removed: AppID 440 \"$tool\"\n")
+        ComponentUpdater.ensure(context, false)
+        var ls = JSONObject(File(context.filesDir, "components/updates.json").readText()).getJSONObject("fexLinux")
+        assertEquals("fex-2612-r24", ls.getString("current"))
+        assertEquals("fex-2612-r23", ls.getString("previous"))
+        assertEquals("fex-2612-r23", ls.getJSONObject("booted").optString("440"))
+        fexHistory(context, "2026-12-01 08:00:00 fex-2612-r23", "2026-12-01 09:30:00 fex-2612-r24")
+        File(logs, "console_log.txt").appendText((1..2).joinToString("") { i ->
+            "[2026-12-01 10:0$i:00] Game process added : AppID 440 \"$tool\"\n[2026-12-01 10:0$i:05] Game process removed: AppID 440 \"$tool\"\n"
+        })
+        ComponentUpdater.ensure(context, false)
+        ls = JSONObject(File(context.filesDir, "components/updates.json").readText()).getJSONObject("fexLinux")
+        assertEquals("fex-2612-r23", ls.getString("current"))
+        assertEquals(listOf("fex-2612-r24"), (0 until ls.getJSONArray("bad").length()).map { ls.getJSONArray("bad").getString(it) })
+    }
+
+    @Test fun linuxFexLaunchesBeforeTheInstalledBuildArrivedAreNotCounted() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        fexCatalog(context)
+        fexHistory(context, "2026-12-01 09:30:00 fex-2612-r23")
+        val logs = File(SessionPrefs.steamRoot(context, "x86_64"), "logs").apply { mkdirs() }
+        val tool = "/root/.local/share/Steam/compatibilitytools.d/Proton 10.0/proton waitforexitandrun"
+        File(logs, "console_log.txt").writeText("[2026-12-01 09:00:00] Game process added : AppID 440 \"$tool\"\n[2026-12-01 09:05:00] Game process removed: AppID 440 \"$tool\"\n")
+        ComponentUpdater.ensure(context, false)
+        val ls = JSONObject(File(context.filesDir, "components/updates.json").readText()).getJSONObject("fexLinux")
+        assertEquals("fex-2612-r23", ls.getString("previous"))
+        assertFalse(ls.optJSONObject("booted")?.has("440") ?: false)
+    }
+
+    @Test fun linuxFexClosesOnTheKeptPreviousBuildDoNotJudgeTheTrial() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        fexCatalog(context)
+        fexTrial(context, closes = 2, installed = "fex-2612-r23")
+        ComponentUpdater.ensure(context, false)
+        val ls = JSONObject(File(context.filesDir, "components/updates.json").readText()).getJSONObject("fexLinux")
+        assertEquals("fex-2612-r24", ls.getString("current"))
+        assertFalse(ls.has("bad"))
+        assertEquals("fex-2612-r23", ls.getJSONObject("booted").optString("440"))
+        assertEquals(0, ls.getJSONObject("failed").optInt("440"))
+    }
+
+    @Test fun linuxFexRunsOnAnUnknownBuildAreNotJudged() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        fexCatalog(context)
+        fexTrial(context, closes = 2, installed = "fex-2611-r9")
+        ComponentUpdater.ensure(context, false)
+        val ls = JSONObject(File(context.filesDir, "components/updates.json").readText()).getJSONObject("fexLinux")
+        assertEquals("fex-2612-r24", ls.getString("current"))
+        assertFalse(ls.has("bad"))
+        assertFalse(ls.has("failed"))
+        assertEquals("fex-2612-r23", ls.getJSONObject("booted").optString("440"))
+    }
+
+    @Test fun linuxFexAutoGoesBackWhenAGameClosesTwice() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        fexCatalog(context)
+        fexTrial(context, closes = 2)
+        ComponentUpdater.ensure(context, false)
+        val ls = JSONObject(File(context.filesDir, "components/updates.json").readText()).getJSONObject("fexLinux")
+        assertEquals("fex-2612-r23", ls.getString("current"))
+        assertEquals("fex-2612-r24", ls.getJSONArray("bad").getString(0))
+        assertEquals("fex-2612-r23", ComponentUpdater.fexLinux(context)!!.build.tag)
+        assertTrue(ComponentUpdater.fexLinuxStatus(context)!!.note.isNotEmpty())
+    }
+
+    @Test fun linuxFexStaysAfterOneCloseAndAChosenBuildIsNeverRolledBack() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        fexCatalog(context)
+        fexTrial(context, closes = 1)
+        ComponentUpdater.ensure(context, false)
+        assertEquals("fex-2612-r24", ComponentUpdater.fexLinux(context)!!.build.tag)
+        SessionPrefs.setFexChoice(context, FexCatalog.Choice(FexCatalog.PAIR, pair = "fex-2612-r24"))
+        try {
+            fexTrial(context, closes = 2)
+            ComponentUpdater.ensure(context, false)
+            assertEquals("fex-2612-r24", ComponentUpdater.fexLinux(context)!!.build.tag)
+            assertFalse(JSONObject(File(context.filesDir, "components/updates.json").readText()).getJSONObject("fexLinux").has("bad"))
+        } finally {
+            SessionPrefs.setFexChoice(context, FexCatalog.Choice())
+        }
+    }
+
+    @Test fun closesOnAChosenBuildDoNotCountAgainstTheAutoTrial() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        fexCatalog(context)
+        SessionPrefs.setFexChoice(context, FexCatalog.Choice(FexCatalog.PAIR, pair = "fex-2612-r23"))
+        try {
+            fexTrial(context, closes = 1)
+            ComponentUpdater.ensure(context, false)
+            SessionPrefs.setFexChoice(context, FexCatalog.Choice())
+            val tool = "/root/.local/share/Steam/compatibilitytools.d/Proton 10.0/proton waitforexitandrun"
+            val fmt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
+            val now = System.currentTimeMillis() + 2000
+            File(SessionPrefs.steamRoot(context, "x86_64"), "logs/console_log.txt").appendText(
+                "[${fmt.format(java.util.Date(now))}] Game process added : AppID 440 \"$tool\"\n[${fmt.format(java.util.Date(now + 5000))}] Game process removed: AppID 440 \"$tool\"\n")
+            ComponentUpdater.ensure(context, false)
+            val ls = JSONObject(File(context.filesDir, "components/updates.json").readText()).getJSONObject("fexLinux")
+            assertEquals("fex-2612-r24", ls.getString("current"))
+            assertFalse(ls.has("bad"))
+            assertEquals(1, ls.getJSONObject("failed").optInt("440"))
+        } finally {
+            SessionPrefs.setFexChoice(context, FexCatalog.Choice())
+        }
+    }
+
+    private val fexDll = "files/lib/wine/aarch64-windows/libarm64ecfex.dll"
+
+    private fun fexTool(context: Context, dir: String) =
+        File(com.droiddeck.launcher.runtime.LinuxRuntime.rootDir(context), "root/.local/share/Steam/compatibilitytools.d/$dir")
+
+    private fun fexProton(context: Context, dir: String, dll: String) {
+        val tool = fexTool(context, dir)
+        File(tool, "files/lib/wine/aarch64-windows").mkdirs()
+        File(tool, "proton").writeText("")
+        File(tool, "version").writeText("1 $dir\n")
+        File(tool, fexDll).writeText(dll)
+        File(tool, "files/lib/wine/aarch64-windows/libwow64fex.dll").writeText(dll)
+    }
+
+    private fun fexPackage(context: Context, name: String, dll: String) = wcp(context, name, mapOf(
+        "profile.json" to JSONObject().put("type", "FEXCore-Linux").put("versionName", name.removeSuffix(".wcp")).toString().toByteArray(),
+        fexDll to dll.toByteArray(),
+        "files/lib/wine/aarch64-windows/libwow64fex.dll" to dll.toByteArray(),
+    ))
+
+    @Test fun aChosenWindowsFexIsPinnedWithoutTheNetwork() {
+        val stored = setOf("mine.wcp")
+        assertEquals("mine.wcp", ComponentUpdater.pinned("mine.wcp") { it in stored })
+        assertNull(ComponentUpdater.pinned("DD-FEXCore-2612.1-r24.wcp") { it in stored })
+        assertNull(ComponentUpdater.pinned(null) { it in stored })
+    }
+
+    @Test fun theDeviceWindowsFexGoesIntoEveryProtonOverItsOwnPickAndKeepsStoredFiles() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val first = "DroidDeck-Proton-11-12.8"
+        val second = "DroidDeck-Proton-11-12.7"
+        fexProton(context, first, "shipped-first")
+        fexProton(context, second, "shipped-second")
+        fexPackage(context, "DD-FEXCore-2611+50-nightly.wcp", "user")
+        fexPackage(context, "DD-FEXCore-2611+52-nightly.wcp", "device")
+        val protons = ComponentsManager.protons(context)
+        assertEquals(2, protons.size)
+        ComponentsManager.swap(context, protons.first { it.dir.name == first }.id, "DD-FEXCore-2611+50-nightly.wcp")
+        assertEquals("user", File(fexTool(context, first), fexDll).readText())
+        SessionPrefs.setComponentMode(context, "fex", ComponentUpdates.MANUAL)
+        SessionPrefs.setFexChoice(context, FexCatalog.Choice(FexCatalog.MIX, windows = "DD-FEXCore-2611+52-nightly.wcp"))
+        try {
+            ComponentUpdater.ensure(context, false)
+            assertEquals("device", File(fexTool(context, first), fexDll).readText())
+            assertEquals("device", File(fexTool(context, second), fexDll).readText())
+            val chosen = ComponentsManager.activeChoices(context)
+            for (p in protons) assertEquals("DD-FEXCore-2611+52-nightly.wcp", chosen[p.id]?.get("fex")?.file)
+            assertTrue(ComponentsManager.isStored(context, "DD-FEXCore-2611+50-nightly.wcp"))
+            assertTrue(ComponentsManager.isStored(context, "DD-FEXCore-2611+52-nightly.wcp"))
+
+        } finally {
+            SessionPrefs.setFexChoice(context, FexCatalog.Choice())
+        }
+    }
+
+    @Test fun onlyX86ProtonRunsOnTheArmClientJudgeLinuxFex() {
+        val x64 = ComponentUpdates.Launch("1", "Proton - Experimental", "2026-12-01 10:02:00", 5)
+        val x86 = ComponentUpdates.Launch("2", "Proton 10.0", "2026-12-01 10:01:00", 5)
+        val arm = ComponentUpdates.Launch("3", "Proton 11.0 (ARM64)", "2026-12-01 10:00:00", 5)
+        val droid = ComponentUpdates.Launch("4", "DroidDeck-Proton-11-14.5-x86_64", "2026-12-01 10:03:00", 5)
+        val droidArm = ComponentUpdates.Launch("5", "DroidDeck-Proton-11-14.5", "2026-12-01 10:04:00", 5)
+        val steam = java.nio.file.Files.createTempDirectory("fexruns").toFile()
+        try {
+            File(steam, "compatibilitytools.d/${droid.tool}/files/lib/wine/x86_64-unix").mkdirs()
+            File(steam, "compatibilitytools.d/${droidArm.tool}/files/lib/wine/x86_64-unix").mkdirs()
+            File(steam, "compatibilitytools.d/${droidArm.tool}/files/bin-arm64").mkdirs()
+            File(steam, "compatibilitytools.d/${arm.tool}/files/bin-arm64").mkdirs()
+            assertEquals(listOf(x86, x64, droid),
+                ComponentUpdater.fexRuns(listOf(x64), listOf(arm, x86, droid, droidArm)) { ComponentUpdater.x86Tool(steam, it) })
+        } finally {
+            java.nio.file.Files.walk(steam.toPath()).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach(java.nio.file.Files::delete) }
+        }
     }
 
     private fun proton(dir: String, valve: Boolean = false, version: String = "$dir-1") =
@@ -314,8 +1114,8 @@ class ComponentUpdatesTest {
 
     @Test fun aSourceThatFailsToListKeepsItsPreviousPackages() {
         val previous = JSONArray()
-            .put(JSONObject().put("file", "DD-dxvk-arm64ec-3.1.1+198-nightly.wcp").put("release", ComponentsManager.DD_NIGHTLY))
-            .put(JSONObject().put("file", "dxvk-3.1.1-linux.wcp").put("release", "Dxvk-Linux"))
+            .put(listed("DD-dxvk-arm64ec-3.1.1+198-nightly.wcp", ComponentsManager.DD_NIGHTLY))
+            .put(listed("dxvk-3.1.1-linux.wcp", "Dxvk-Linux"))
         val into = JSONArray()
         ComponentsManager.keepSource(previous, ComponentsManager.DD_NIGHTLY, into)
         assertEquals(1, into.length())
@@ -324,6 +1124,19 @@ class ComponentUpdatesTest {
         assertEquals(1, into.length())
     }
 
+    @Test fun aListingWithPackagesFromAnotherRepositoryKeepsAskingForARefresh() {
+        val old = listed("dxvk-3.1.1-linux.wcp", "Dxvk-Linux", "https://github.com/The412Banner/Nightlies/releases/download/Dxvk-Linux/dxvk-3.1.1-linux.wcp")
+        val current = JSONArray().put(listed("dxvk-3.2.1-linux.wcp", "Dxvk-Linux"))
+        assertFalse(ComponentsManager.hasForeignItems(JSONObject().put("items", current)))
+        assertTrue(ComponentsManager.hasForeignItems(JSONObject().put("items", JSONArray().put(old))))
+        val into = JSONArray()
+        ComponentsManager.keepSource(JSONArray().put(old).put(current.getJSONObject(0)), "Dxvk-Linux", into)
+        assertTrue(ComponentsManager.hasForeignItems(JSONObject().put("items", into)))
+    }
+
+    private fun listed(file: String, release: String, url: String = "https://github.com/${ComponentsManager.DD_COMPONENTS}/releases/download/$release/$file") =
+        JSONObject().put("file", file).put("release", release).put("url", url)
+
     @Test fun everyBuildAutoEverPlacedCountsAsItsOwn() {
         val state = JSONObject().put("lines", JSONObject()
             .put("dxvk", JSONObject().put("current", "b.wcp").put("previous", ComponentUpdates.ORIGINAL)
@@ -331,6 +1144,15 @@ class ComponentUpdatesTest {
             .put("fex", JSONObject().put("current", "f2.wcp").put("previous", "f1.wcp")))
         assertEquals(setOf("a.wcp", "b.wcp", "c.wcp", "f1.wcp", "f2.wcp"), ComponentUpdater.placed(state))
         assertEquals(emptySet<String>(), ComponentUpdater.placed(JSONObject()))
+    }
+
+    @Test fun theBuildsAutoAppliedAreListedPerProton() {
+        val state = JSONObject().put("lines", JSONObject()
+            .put("dxvk-arm64ec", JSONObject().put("current", "b.wcp").put("applied", JSONObject().put("dd-proton", "b.wcp").put("other", "")))
+            .put("fex", JSONObject().put("applied", JSONObject().put("dd-proton", "f.wcp")))
+            .put("vkd3d", JSONObject().put("current", "v.wcp")))
+        assertEquals(mapOf("dd-proton" to setOf("b.wcp", "f.wcp")), ComponentUpdater.applied(state))
+        assertEquals(emptyMap<String, Set<String>>(), ComponentUpdater.applied(JSONObject()))
     }
 
     @Test fun aBuildAutoMovedPastStillCountsUntilTheHandBackCompletes() {

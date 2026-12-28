@@ -6,6 +6,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.performClick
@@ -26,6 +27,7 @@ import com.droiddeck.launcher.stores.xbox.XboxContent
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -64,9 +66,35 @@ class StoreRestorationTest {
         }
         compose.mainClock.advanceTimeBy(100)
         compose.onNodeWithText(ctx.getString(R.string.stores_xbox_content_title)).assertExists()
-        compose.onNodeWithText("Missing or ambiguous MicrosoftGame.config.").assertExists()
+        compose.onNodeWithText("Missing or ambiguous game manifest.").assertExists()
         compose.onNodeWithText(ctx.getString(android.R.string.ok)).performClick()
         compose.runOnIdle { assertNull(XboxContent.plan) }
+    }
+
+    @Test fun aStoresPageWithEveryStoreHiddenOffersManageStoresUntilOneIsBack() {
+        ctx.getSharedPreferences("session", 0).edit().clear().commit()
+        StoreTabsState.load(ctx)
+        for (tab in StoreTabsState.tabs) StoreTabsState.setShown(ctx, tab.store, false)
+        ManageStores.open = false
+        compose.mainClock.autoAdvance = false
+        compose.setContent { DroidDeckTheme { StoresPage(state(), actions(), Modifier) } }
+        compose.mainClock.advanceTimeBy(2_000)
+        val manage = compose.onNodeWithText(ctx.getString(R.string.library_manage_stores))
+        manage.assertIsDisplayed().performClick()
+        compose.mainClock.advanceTimeBy(500)
+        compose.runOnIdle {
+            assertTrue(ManageStores.open)
+            StoreTabsState.setShown(ctx, Store.EPIC, true)
+            ManageStores.open = false
+        }
+        compose.waitUntil(5_000) {
+            compose.mainClock.advanceTimeBy(100)
+            shadowOf(android.os.Looper.getMainLooper()).idle()
+            compose.onAllNodesWithText(ctx.getString(R.string.library_manage_stores)).fetchSemanticsNodes().isEmpty()
+        }
+        compose.onNodeWithText(Store.EPIC.shortLabel).assertExists()
+        ctx.getSharedPreferences("session", 0).edit().clear().commit()
+        StoreTabsState.load(ctx)
     }
 
     @Test fun packageChoicesRenderOutsideTheStoresPage() {
@@ -134,7 +162,7 @@ class StoreRestorationTest {
 
     private fun state() = FrontEndState(
         installed = "r9", ready = true, available = null, busy = false, stage = "", percent = -1,
-        desktopInstalled = true, offlineAccount = null, offline = false, frameGenLabel = "",
+        desktopInstalled = true, offlineAccount = null, frameGenLabel = "",
         romsDir = null, logsEnabled = false, steamGames = emptyList(), emulators = emptyList(), running = null,
         pageKey = "test-game", navigate = "games",
     )
@@ -143,9 +171,9 @@ class StoreRestorationTest {
         onPlay = {}, onPlayDesktopUi = {}, onSteamGame = {}, onDesktop = {}, onEmulator = {},
         onRom = {}, onResume = {}, onSteamSettings = {}, onDesktopSettings = {},
         onInstallPackage = {}, onRemovePackage = {}, onRuntime = {}, onFrameGenPick = {},
-        onImportLossless = {}, onProtons = {}, onComponents = {}, onPerformance = {},
-        onRoms = {}, onFiles = {}, onLogs = {}, onOffline = {},
-        onWirelessAdbPair = { _, _, _, _ -> }, onWirelessAdbApply = { _, _, _, _ -> },
+        onProtons = {}, onComponents = {}, onPerformance = {},
+        onRoms = {}, onFiles = {}, onLogs = {},
+        
         onSetPhantomProcessLimit = { _, _ -> },
     )
 }

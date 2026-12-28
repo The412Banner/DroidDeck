@@ -57,6 +57,27 @@ class EffectsSourceCacheTest(unittest.TestCase):
     def test_resize_replaces_the_cached_view_and_descriptor(self):
         self.check_cache('resize')
 
+    def test_generated_frames_keep_separate_descriptors_until_completion(self):
+        self.check_cache('generated')
+
+    def test_queued_pictures_keep_their_views_and_wait_for_nothing(self):
+        self.check_cache('queued')
+
+    def test_generated_settings_snapshot_and_source_layout_restoration(self):
+        self.check_cache('generated-layout')
+
+    def test_the_npu_doubles_the_picture_and_fsr_covers_the_rest(self):
+        self.check_cache('npu')
+
+    def test_every_recorded_frame_fills_the_smaa_tables(self):
+        self.check_cache('smaa-tables')
+
+    def test_failed_settle_during_target_resize_aborts_effects_pass(self):
+        self.check_cache('settle-quarantine')
+
+    def test_crt_variant_failure_falls_back_to_classic_and_glow_quarantine_aborts(self):
+        self.check_cache('crt-fallback')
+
 
 if __name__ == '__main__':
     unittest.main()

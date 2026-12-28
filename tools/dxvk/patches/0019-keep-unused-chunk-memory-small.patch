@@ -1,0 +1,48 @@
+From: Kurt Himebauch <136133082+xXJSONDeruloXx@users.noreply.github.com>
+Subject: [PATCH] dxvk: keep unused chunk memory small on unified memory.
+
+DXVK takes a chunk of at least four times the size of the resource that needs
+one, and doubles the chunk size whenever the next one is at most half of what
+is allocated already. One large image is enough for a 256 MiB chunk, and on a
+phone the unused part is system memory nothing else can use: 540 MiB allocated
+for 280 MiB in use at a title screen. There, give an image that would fill
+most of a chunk its own allocation and double the chunk size at an eighth of
+the allocated memory. Large games still get large chunks, and as an own
+allocation is at least a sixteenth of the allocated memory, few are made.
+---
+ src/dxvk/dxvk_memory.cpp | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+--- a/src/dxvk/dxvk_memory.cpp
++++ b/src/dxvk/dxvk_memory.cpp
+@@ -939,6 +939,18 @@ namespace dxvk {
+         }
+       }
+ 
++      // On unified memory the unused part of a chunk is memory that the rest of
++      // the system does without. Do not size chunks after one large resource,
++      // and give images that would fill most of a chunk their own allocation.
++      if (m_device->isUnifiedMemoryArchitecture()) {
++        minResourcesPerChunk = 1u;
++
++        if (!(allocationInfo.properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
++          maxChunkSize = std::min(maxChunkSize, std::max(
++            selectedPool.nextChunkSize, type.stats.memoryAllocated / 8u) / 2u);
++        }
++      }
++
+       if (size * minResourcesPerChunk > maxChunkSize) {
+         DxvkDeviceMemory memory = allocateDeviceMemory(type, requirements.size, nullptr);
+ 
+@@ -1575,8 +1587,10 @@ namespace dxvk {
+ 
+     // If we expect the application to require more memory in the
+     // future, increase the chunk size for subsequent allocations.
++    VkDeviceSize growthRatio = m_device->isUnifiedMemoryArchitecture() ? 8u : 2u;
++
+     if (pool.nextChunkSize < pool.maxChunkSize
+-     && pool.nextChunkSize <= type.stats.memoryAllocated / 2u)
++     && pool.nextChunkSize <= type.stats.memoryAllocated / growthRatio)
+       pool.nextChunkSize *= 2u;
+ 
+     // Add the newly created chunk to the pool

@@ -3,8 +3,10 @@ package com.droiddeck.launcher.stores
 import android.content.Context
 import android.os.StatFs
 import android.os.storage.StorageManager
+import com.droiddeck.launcher.frontend.AddedGames
 import com.droiddeck.launcher.runtime.LinuxRuntime
 import com.droiddeck.launcher.session.GameStorage
+import com.droiddeck.launcher.session.SecondaryLibrary
 import com.droiddeck.launcher.session.SessionPrefs
 import java.io.File
 import java.util.zip.CRC32
@@ -12,6 +14,7 @@ import java.util.zip.CRC32
 object StoreInstallRoot {
     const val SPACE_UNKNOWN = -1L
     private const val INTERNAL = "root/Games/Stores"
+    const val INTERNAL_GUEST = "/$INTERNAL"
     private const val ON_VOLUME = "Games"
     const val GUEST_EXTERNAL = "/mnt/droiddeck-stores"
 
@@ -28,6 +31,8 @@ object StoreInstallRoot {
 
     @JvmStatic
     fun availableBytes(file: File): Long = probeAvailableBytes(file, { StatFs(it.path).availableBytes }, { it.usableSpace })
+
+    fun allocationUnit(folder: File): Long = runCatching { StatFs(folder.path).blockSizeLong }.getOrDefault(0L).coerceAtLeast(1L)
 
     internal fun probeAvailableBytes(file: File, statBytes: (File) -> Long, usableBytes: (File) -> Long): Long {
         var dir: File? = if (file.isDirectory) file else file.parentFile
@@ -159,12 +164,30 @@ object StoreInstallRoot {
         }
     }
 
-    fun externalRootsForXodus(context: Context): List<Pair<File, String>> {
-        val roots = externalRoots(context)
+    fun externalRootsForXodus(context: Context): List<Pair<File, String>> =
+        withSelectedLibrary(context, externalRoots(context))
+
+    private fun withSelectedLibrary(context: Context, roots: List<Pair<File, String>>): List<Pair<File, String>> {
         val selectedLibrary = GameStorage.effective(context)?.let { File(it.path, ON_VOLUME) }
             ?.takeUnless { isInternal(context, it) } ?: return roots
         return withSelectedLibrary(roots, selectedLibrary, guestFor(context, selectedLibrary))
     }
+
+    /**
+     * The selected library is already mounted as /mnt/droiddeck-sd, and the native hook names a file after the deepest
+     * mount that holds it, so a second mount of the whole Games folder renames every game in it (Easy Anti-Cheat then
+     * does not find its executable). Only Xbox games run from the second path.
+     */
+    fun externalRootsForSession(context: Context): List<Pair<File, String>> {
+        val own = externalRoots(context)
+        return sessionRoots(own, withSelectedLibrary(context, own))
+    }
+
+    internal fun sessionRoots(own: List<Pair<File, String>>, withLibrary: List<Pair<File, String>>): List<Pair<File, String>> =
+        own + withLibrary.drop(own.size).mapNotNull { (library, guest) ->
+            val xbox = storeDir(library, Store.XBOX)
+            if (library.isDirectory && (xbox.isDirectory || xbox.mkdirs())) xbox to "$guest/${xbox.name}" else null
+        }
 
     internal fun withSelectedLibrary(roots: List<Pair<File, String>>, library: File, base: String): List<Pair<File, String>> {
         if (roots.any { it.first.absolutePath == library.absolutePath }) return roots
@@ -178,6 +201,24 @@ object StoreInstallRoot {
 
     fun externalBindSpecsForXodus(context: Context): List<String> =
         externalBindSpecs(externalRootsForXodus(context), LinuxRuntime.rootDir(context))
+
+    fun guestBinds(context: Context): List<String> {
+        val out = ArrayList<String>(externalBindSpecs(context))
+        val root = LinuxRuntime.rootDir(context)
+        GameStorage.effective(context)?.takeIf { File(it.path).isDirectory }?.let { library ->
+            val content = SecondaryLibrary.contentPath(File(library.path)).path
+            for (guest in SecondaryLibrary.CARD_GUESTS) {
+                File(root, guest.removePrefix("/")).mkdirs()
+                out += "$content:$guest"
+            }
+        }
+        for (folder in AddedGames.roots(context)) {
+            if (!folder.host.isDirectory || !folder.host.canRead()) continue
+            File(root, folder.guest.removePrefix("/")).mkdirs()
+            out += folder.host.path + ":" + folder.guest
+        }
+        return out
+    }
 
     internal fun externalBindSpecs(roots: List<Pair<File, String>>, guestRoot: File): List<String> =
         roots.mapNotNull { (host, guest) ->
@@ -226,19 +267,43 @@ object StoreInstallRoot {
     fun storeDir(root: File, store: Store): File = File(root, store.folder)
 
     fun gameFolders(context: Context): List<File> = roots(context).flatMap { root ->
-        Store.entries.flatMap { store ->
+        Store.entries.filter { it != Store.STEAM }.flatMap { store ->
             storeDir(root, store).listFiles { f -> f.isDirectory }?.sortedBy { it.name.lowercase() } ?: emptyList()
         }
     }
 
     fun folderFor(context: Context, store: Store, id: String, title: String, root: File = installRoot(context)): File =
-        existingFolder(context, store, id, title) ?: File(storeDir(root, store), folderName(title, id))
+        existingFolder(context, store, id, title) ?: File(storeDir(root, store), folderName(title, id)).let { folder ->
+            val own = folder.path + " " + folderName("", id)
+            (sequenceOf(folder, File(own)) + generateSequence(2) { it + 1 }.map { File("$own ($it)") }).first { !heldByAnother(it, store, id) }
+        }
+
+    private val CLAIMED = setOf(Store.ROCKSTAR, Store.UBISOFT)
+
+    private fun heldByAnother(folder: File, store: Store, id: String): Boolean {
+        if (store == Store.BATTLENET) return false
+        if (store in CLAIMED && StoreInstalls.isDiscarding(folder)) return true
+        val record = StoreGameSidecar.read(folder) ?: return store in CLAIMED && StoreGameSidecar.file(folder).exists()
+        return !record.belongsTo(store, id)
+    }
+
+    fun recordedFolder(context: Context, store: Store, id: String, root: File): File? =
+        recorded(foldersIn(root, store) + storeFolders(context, store), store, id)
+
+    private fun storeFolders(context: Context, store: Store): List<File> =
+        roots(context).flatMap { foldersIn(it, store) }
+
+    private fun foldersIn(root: File, store: Store): List<File> =
+        storeDir(root, store).listFiles { f -> f.isDirectory }?.toList().orEmpty()
+
+    private fun recorded(folders: List<File>, store: Store, id: String): File? =
+        folders.firstOrNull { StoreGameSidecar.read(it)?.belongsTo(store, id) == true }
 
     fun existingFolder(context: Context, store: Store, id: String, title: String): File? {
-        val all = roots(context).flatMap { r -> storeDir(r, store).listFiles { f -> f.isDirectory }?.toList().orEmpty() }
-        all.firstOrNull { folder -> StoreGameSidecar.read(folder)?.let { it.store == store && it.id == id } == true }?.let { return it }
+        val all = storeFolders(context, store)
+        recorded(all, store, id)?.let { return it }
         val name = folderName(title, id)
-        return all.firstOrNull { it.name == name && StoreGameSidecar.read(it)?.isInstalled != true }
+        return all.firstOrNull { it.name == name && StoreGameSidecar.read(it)?.isInstalled != true && !heldByAnother(it, store, id) }
     }
 
     class Unfinished(val store: Store, val id: String?, val folder: File)
@@ -246,7 +311,7 @@ object StoreInstallRoot {
     fun isFinished(folder: File): Boolean = StoreGameSidecar.read(folder)?.isInstalled == true
 
     fun unfinished(context: Context): List<Unfinished> = roots(context).flatMap { root ->
-        Store.entries.filter { it != Store.BATTLENET }.flatMap { store ->
+        Store.entries.filter { it != Store.BATTLENET && it != Store.STEAM }.flatMap { store ->
             storeDir(root, store).listFiles { f -> f.isDirectory }.orEmpty().mapNotNull { folder ->
                 val sidecar = StoreGameSidecar.read(folder)
                 when {

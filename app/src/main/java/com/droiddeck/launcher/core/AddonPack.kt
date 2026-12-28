@@ -3,6 +3,7 @@ package com.droiddeck.launcher.core
 import android.content.Context
 import android.util.Log
 import com.droiddeck.launcher.BuildConfig
+import com.droiddeck.launcher.lab.LabOverlay
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -16,7 +17,9 @@ import java.io.FileInputStream
 internal class AddonPack(
     val name: String, private val sha256: String, val size: Long, private val required: List<String>,
     private val reuseDeviceCopy: Boolean = sha256.isEmpty() && !BuildConfig.CI_BUILD,
+    private val labBuild: Boolean = LabOverlay.active != null,
     private val bundle: (Context) -> java.io.InputStream = { it.assets.open("packs/$name.tar.zst") },
+    private val sources: List<String>? = null,
 ) {
     sealed interface State {
         data object Missing : State
@@ -29,9 +32,17 @@ internal class AddonPack(
     val state: StateFlow<State> = mutableState.asStateFlow()
     private val lock = Any()
 
+    @Volatile var failure: String? = null
+        private set
+
+    /** The last download was cut off and can continue, so its failure is not the pack's. */
+    @Volatile var cutOff = false
+        private set
+    @Volatile private var patient = true
+
     val available: Boolean get() = sha256.isNotEmpty()
     private val tag get() = "pack-$name-${sha256.take(16)}"
-    private val urls get() = listOfNotNull(
+    private val urls get() = sources ?: listOfNotNull(
         "https://github.com/$REPO/releases/download/$tag/$name.tar.zst",
         BuildConfig.PR_NUMBER.takeIf { it > 0 }?.let { "https://github.com/$PR_REPO/releases/download/pr-$it/$tag.tar.zst" },
     )
@@ -42,7 +53,8 @@ internal class AddonPack(
 
     fun installed(context: Context): Boolean = version(context).isNotEmpty() && File(dir(context), COMPLETE).isFile
 
-    private fun version(context: Context): String = if (!reuseDeviceCopy) sha256 else deviceCopy(context).orEmpty()
+    private fun version(context: Context): String =
+        if (reuseDeviceCopy || (labBuild && name != "proot")) deviceCopy(context) ?: sha256 else sha256
 
     private fun deviceCopy(context: Context): String? = root(context).listFiles().orEmpty()
         .filter { dir ->
@@ -58,15 +70,26 @@ internal class AddonPack(
             .also { mutableState.value = it }
     }
 
-    fun ensure(context: Context, onReady: (Context) -> Unit = {}) {
+    fun ensure(context: Context, onReady: (Context) -> Unit = {}) = ensure(context, true, onReady)
+
+    private fun ensure(context: Context, wait: Boolean, onReady: (Context) -> Unit = {}) {
         val app = context.applicationContext
         synchronized(lock) {
             if (installed(app)) { mutableState.value = State.Ready; return }
-            if (mutableState.value is State.Downloading) return
+            if (mutableState.value is State.Downloading) {
+                if (!wait) patient = false
+                return
+            }
+            patient = wait
             mutableState.value = State.Downloading(0f)
+            failure = null
+            cutOff = false
         }
         scope.launch {
-            val ok = runCatching { install(app) }.onFailure { Log.w(TAG, "$name: install failed", it) }.getOrDefault(false)
+            val ok = runCatching { install(app) }.onFailure {
+                Log.w(TAG, "$name: install failed", it)
+                failure = it.toString()
+            }.getOrDefault(false)
             mutableState.value = if (ok) State.Ready else State.Failed
             if (ok) onReady(app)
         }
@@ -76,6 +99,17 @@ internal class AddonPack(
     fun await(context: Context, running: () -> Boolean = { true }, onState: (State) -> Unit = {}): Boolean {
         if (installed(context)) return true
         ensure(context)
+        return follow(context, running, onState)
+    }
+
+    /** Like [await], but does not wait for a lost network: a session start goes on without the pack. */
+    fun awaitNow(context: Context, running: () -> Boolean): Boolean {
+        if (installed(context)) return true
+        ensure(context, wait = false)
+        return follow(context, running) {}
+    }
+
+    private fun follow(context: Context, running: () -> Boolean, onState: (State) -> Unit): Boolean {
         while (running()) {
             val now = state.value
             onState(now)
@@ -90,20 +124,32 @@ internal class AddonPack(
 
     private fun install(context: Context): Boolean {
         if (!available) {
-            Log.w(TAG, if (reuseDeviceCopy) "$name: this build has no pack and none is installed" else "$name: this build has no pack")
+            failure = if (reuseDeviceCopy) "this build has no pack and none is installed" else "this build has no pack"
+            Log.w(TAG, "$name: $failure")
             return false
         }
         val root = root(context).apply { mkdirs() }
         val archive = File(root, "$sha256.tar.zst")
+        val problems = mutableListOf<String>()
         val downloaded = bundled(context, archive) || urls.any { url ->
-            Downloader.downloadFile(url, archive, true, sha256) { p -> mutableState.value = State.Downloading(p.coerceIn(0f, 1f)) }
-                .also { if (!it) archive.delete() }
+            Downloader.downloadFile(url, archive, true, sha256, null, { p -> mutableState.value = State.Downloading(p.coerceIn(0f, 1f)) }, { patient })
+                .also {
+                    if (it) return@also
+                    if (Downloader.canContinue(archive, size, sha256)) cutOff = true
+                    Downloader.lastFailure()?.let(problems::add)
+                }
         }
-        if (!downloaded) return false
+        if (!downloaded) {
+            failure = problems.joinToString("; ").ifEmpty { "download failed" }
+            return false
+        }
         val staging = File(root, "$sha256.partial")
         staging.deleteRecursively()
         try {
-            if (!FileInputStream(archive).use { TarZst.extract(it, staging) }) return false
+            if (!FileInputStream(archive).use { TarZst.extract(it, staging) }) {
+                failure = "could not unpack the pack"
+                return false
+            }
             check(required.all { File(staging, it).isFile }) { "$name pack is incomplete" }
             File(staging, COMPLETE).writeText(sha256)
             val target = dir(context)
@@ -118,8 +164,10 @@ internal class AddonPack(
     }
 
     internal fun bundled(context: Context, archive: File): Boolean {
+        // Without a bundled pack the archive may be a partial download, which stays.
+        val packed = runCatching { bundle(context) }.getOrNull() ?: return false
         val copied = runCatching {
-            bundle(context).use { input -> archive.outputStream().use { input.copyTo(it) } }
+            packed.use { input -> archive.outputStream().use { input.copyTo(it) } }
         }.isSuccess
         if (copied && Hashes.sha256(archive).equals(sha256, ignoreCase = true)) return true
         if (copied) Log.w(TAG, "$name: the bundled pack does not match the pinned digest")
@@ -152,5 +200,17 @@ internal class AddonPack(
         @JvmField
         val POWERVR = AddonPack("powervr", BuildConfig.PACK_POWERVR_SHA256, BuildConfig.PACK_POWERVR_SIZE,
             listOf("runtime.tzst", "version.txt"))
+        val UBISOFT = AddonPack("ubisoft", BuildConfig.PACK_UBISOFT_SHA256, BuildConfig.PACK_UBISOFT_SIZE,
+            listOf("droiddeck-upc.exe"))
+        val ROCKSTAR = AddonPack("rockstar", BuildConfig.PACK_ROCKSTAR_SHA256, BuildConfig.PACK_ROCKSTAR_SIZE,
+            listOf("Launcher32.exe", "Launcher64.exe"))
+        val DIRT = AddonPack("dirt", BuildConfig.PACK_DIRT_SHA256, BuildConfig.PACK_DIRT_SIZE, listOf("ws2_32.dll"))
+        /** The in-game upscaler's bridge DLLs (tools/upscale/bridges), staged by UpscaleComponent. */
+        val UPSCALE = AddonPack("upscale", BuildConfig.PACK_UPSCALE_SHA256, BuildConfig.PACK_UPSCALE_SIZE,
+            listOf("bridges/x86_64-windows/libxess.dll", "bridges/x86_64-windows/nvngx.dll"))
+        val EPIC = AddonPack("epic", BuildConfig.PACK_EPIC_SHA256, BuildConfig.PACK_EPIC_SIZE, listOf("EpicGamesLauncher.exe"))
+        /** The Machlator runtime for macOS arm64 games (tools/packs/machlator), staged by MacGames. */
+        val MACHLATOR = AddonPack("machlator", BuildConfig.PACK_MACHLATOR_SHA256, BuildConfig.PACK_MACHLATOR_SIZE,
+            listOf("version", "machlator"))
     }
 }

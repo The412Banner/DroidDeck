@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kurt Himebauch <136133082+xXJSONDeruloXx@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:40:00 -0500
+Subject: [PATCH] FEXUnixLib: Map the code cache above Wine's area
+
+The code cache file is mapped with 8GB of room to grow, wherever the kernel finds
+a place. The kernel searches below a random limit. With a 39-bit address space, in
+about one of eight processes that limit is so close above the area where Wine loads
+programs that the only gap left for 8GB is the one right below the game. SKSE and
+other script extenders need free memory within 2GB below the game's program and
+end the game when there is none, and Wine has to load the game's libraries far
+away. Take free space above Wine's area in that case.
+---
+--- a/Source/Windows/UnixLib/FEXUnixLib.cpp
++++ b/Source/Windows/UnixLib/FEXUnixLib.cpp
+@@ -45,6 +45,10 @@
+ #define PR_SET_VMA_ANON_NAME 0
+ #endif
+ 
++#ifndef MAP_FIXED_NOREPLACE
++#define MAP_FIXED_NOREPLACE 0x100000
++#endif
++
+ #ifndef PR_GET_TPIDRRO_CPU
+ #define PR_GET_TPIDRRO_CPU 0x7F1DBB0
+ #endif
+@@ -167,11 +171,37 @@
+   return STATUS_SUCCESS;
+ }
+ 
++// The kernel maps below a random limit. On a 39-bit address space that limit can lie so close above the area where Wine loads programs
++// that a large mapping only fits right below the game, where script extenders look for memory within 2 GB of it.
++static void* MapFileAboveWine(uint64_t Size, int FD) {
++  constexpr uintptr_t WineAreaEnd = 0x70'0000'0000;
++  constexpr uintptr_t AddressSpaceEnd = 0x80'0000'0000;
++  constexpr uintptr_t Step = 1ULL << 30;
++
++  void* Result = mmap(nullptr, Size, PROT_READ, MAP_SHARED | MAP_NORESERVE, FD, 0);
++  if (Result == MAP_FAILED || reinterpret_cast<uintptr_t>(Result) >= WineAreaEnd || Size < Step) {
++    return Result;
++  }
++
++  for (uintptr_t Address = WineAreaEnd; Address + Size <= AddressSpaceEnd; Address += Step) {
++    void* Above = mmap(reinterpret_cast<void*>(Address), Size, PROT_READ, MAP_SHARED | MAP_NORESERVE | MAP_FIXED_NOREPLACE, FD, 0);
++    if (Above == MAP_FAILED) {
++      continue;
++    }
++    if (reinterpret_cast<uintptr_t>(Above) == Address) {
++      munmap(Result, Size);
++      return Above;
++    }
++    munmap(Above, Size);
++  }
++  return Result;
++}
++
+ static NTSTATUS FEXUnixLib_MapFileHandler(void* _Args) {
+   auto Args = reinterpret_cast<FEXUnixLib_MapFile*>(_Args);
+   // could find a way to dedupe with DiskCacheFilemapper in FEXInterpreter but it's barely any code
+   // fd was already duped by Wine handle translation
+-  Args->Result = mmap(nullptr, Args->MapSize, PROT_READ, MAP_SHARED | MAP_NORESERVE, Args->FD, 0);
++  Args->Result = MapFileAboveWine(Args->MapSize, Args->FD);
+   close(Args->FD);
+   if (Args->Result == (void*)-1) {
+     Args->Result = nullptr;
+-- 
+2.52.0

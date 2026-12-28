@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -149,8 +150,18 @@ class FakeSteamClient(threading.Thread):
             conn.close()
 
 
+def _has_signal(num):
+    try:
+        signal.getsignal(num)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 class AgentTest(unittest.TestCase):
     def setUp(self):
+        if _has_signal(36):
+            self.addCleanup(signal.signal, 36, signal.getsignal(36))
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.dir = Path(self.temp.name)
@@ -179,6 +190,11 @@ class AgentTest(unittest.TestCase):
         self.assertEqual((True, False, False, True),
                          (answer["installed"], answer["running"], answer["installing"], answer["driver"]))
 
+    def test_vr_status_reports_download_progress(self):
+        self.vr_helper('echo "installed=0 running=0 installing=1 driver=1 downloaded=1234 size=571309057"\n')
+        answer = self.ask({"kind": "vr", "action": "status"})
+        self.assertEqual((True, 1234, 571309057), (answer["installing"], answer["downloaded"], answer["size"]))
+
     def test_vr_runs_only_its_own_actions(self):
         log = self.dir / "args"
         self.vr_helper('echo "$@" > %s\n' % log)
@@ -203,7 +219,7 @@ class AgentTest(unittest.TestCase):
 
     def tag(self, wins, arch="arm64"):
         snap = {"displays": {":0": [], ":1": wins}}
-        with patch.dict(os.environ, {"DISPLAY": ":0", "BL_STEAM_CLIENT_ARCH": arch}), \
+        with patch.dict(os.environ, {"DISPLAY": ":0", "DD_STEAM_CLIENT_ARCH": arch}), \
                 patch.object(agent.subprocess, "run") as run, patch.object(agent, "log"):
             run.return_value.returncode = 0
             tagged = agent.tag_game_windows(snap, proc=self.dir / "proc")
@@ -246,6 +262,77 @@ class AgentTest(unittest.TestCase):
                 {"window": 12, "map": "unmapped", "class": "game", "pid": 21},
                 {"window": 13, "map": "viewable", "class": "steam_app_550", "pid": None}]
         self.assertEqual(self.tag(wins), (False, []))
+
+    def test_a_proton_window_run_in_a_worker_takes_its_process_app_id(self):
+        # a store game's Wine process handed to a worker: its parent is zygote, not the reaper
+        self.fake_proc(50, 1, "SplinterCell.exe", {"SteamAppId": "2565121641", "SteamGameId": "11017113558390407168"})
+        self.fake_proc(20, 1, "reaper", {})
+        self.fake_proc(21, 20, "Bully.exe", {"SteamAppId": "12200"})
+        wins = [{"window": 14, "map": "viewable", "class": "steam_app_2565121641", "pid": 50},
+                {"window": 15, "map": "viewable", "class": "steam_app_12200", "pid": 21}]
+        self.assertEqual(self.tag(wins), (True, ["2565121641"]))
+
+    def test_property_batch_keeps_replies_aligned_across_events_errors_and_missing_atoms(self):
+        x = object.__new__(agent.X)
+        x.s, server = socket.socketpair()
+        self.addCleanup(x.close)
+        self.addCleanup(server.close)
+        x.s.settimeout(2)
+        server.settimeout(2)
+        x.events = []
+        x._atoms = {"bad": 3, "missing": 0, "title": 4, "empty": 5, "ids": 6}
+        event = bytes([28]) + bytes(31)
+        error = bytes(32)
+        title = struct.pack("<BBHIIII12x4s", 1, 8, 2, 1, 31, 0, 3, b"abc\0")
+        empty = bytes([1]) + bytes(31)
+        ids = struct.pack("<BBHIIII12xII", 1, 32, 4, 2, 6, 0, 2, 15, 23)
+        server.sendall(event + error + title + empty + ids)
+        self.assertEqual(x.properties(9, x._atoms),
+                         {"bad": None, "missing": None, "title": b"abc", "empty": None, "ids": [15, 23]})
+        self.assertEqual(x.next_event(), event)
+        expected = b"".join(struct.pack("<BBHIIIII", 20, 0, 6, 9, a, 0, 0, 1024) for a in (3, 4, 5, 6))
+        x.s.shutdown(socket.SHUT_WR)
+        with server.makefile("rb") as stream:
+            self.assertEqual(stream.read(), expected)
+
+    def test_unmapped_windows_only_need_full_properties_when_tagged(self):
+        x = object.__new__(agent.X)
+        x.root = 1
+        x.children = lambda w: [2, 3]
+        x.attributes = lambda w: (0, 0, 1)
+        x.geometry = lambda w: None
+        calls = []
+
+        def properties(win, names):
+            names = tuple(names)
+            calls.append((win, names))
+            return {name: [42] if win == 3 and name == "STEAM_GAME" else None for name in names}
+
+        x.properties = properties
+        self.assertEqual([(w["window"], w["appId"]) for w in agent.windows(x)], [(3, 42)])
+        self.assertEqual(calls, [(2, ("STEAM_GAME",)), (3, ("STEAM_GAME",)),
+                                 (3, tuple(n for n in agent.WINDOW_PROPS if n != "STEAM_GAME"))])
+
+    def test_a_window_without_net_wm_pid_takes_its_client_pid_from_the_server(self):
+        x = object.__new__(agent.X)
+        sent = []
+
+        def request(data):
+            sent.append(data)
+            if data[0] == 98:
+                return struct.pack("<BxHIBBBB20x", 1, 1, 0, 1, 147, 0, 0)
+            ids = struct.pack("<III", 0x600000, 1, 0) + struct.pack("<IIII", 0x600004, 2, 4, 18054)
+            return struct.pack("<BxHII20x", 1, 2, len(ids) // 4, 2) + ids
+
+        x.request = request
+        x.root = 1
+        x.children = lambda w: [0x600004]
+        x.attributes = lambda w: (2, 0, 1)
+        x.geometry = lambda w: (0, 0, 1280, 720)
+        x.properties = lambda w, names: dict.fromkeys(names)
+        self.assertEqual(18054, agent.windows(x)[0]["pid"])
+        self.assertEqual((147, 4), (sent[-1][0], sent[-1][1]))
+        self.assertEqual((1, 0x600004, 2), struct.unpack_from("<III", sent[-1], 4))
 
     def test_the_x86_client_still_tags_its_game_classes(self):
         win = {"window": 13, "map": "viewable", "class": "steam_app_550", "pid": None}
@@ -322,6 +409,11 @@ class AgentTest(unittest.TestCase):
         agent.answer(self.dir, self.dir / "req.json")
         self.assertEqual("INVALID_REQUEST", json.loads((self.dir / "resp" / "req.json").read_text())["error"]["code"])
 
+    def test_a_request_listed_twice_keeps_its_first_answer(self):
+        self.assertTrue(self.ask({"kind": "ping"})["ok"])
+        agent.answer(self.dir, self.dir / "req.json")
+        self.assertTrue(json.loads((self.dir / "resp" / "req.json").read_text())["ok"])
+
     def test_request_shape_and_size_are_bounded(self):
         self.assertEqual("INVALID_REQUEST", self.ask([])["error"]["code"])
         self.assertEqual("INVALID_REQUEST", self.ask({"kind": "ping", "unused": "x" * agent.REQUEST_CAP})["error"]["code"])
@@ -348,8 +440,47 @@ class AgentTest(unittest.TestCase):
                 self.assertEqual("INVALID_TARGET", caught.exception.code)
                 connect.assert_not_called()
 
+    def test_one_shot_inspector_eval_prints_the_session_answer_without_a_launch_dir(self):
+        import contextlib
+        import io
+        url = "ws://127.0.0.1:43117/0f8fad5b-d9cb-469f-a165-70867728950e"
+        seen = {}
+
+        def evaluate(agent_dir, expression, target=None, await_promise=True, timeout=15, inspector=None, command_line_api=False):
+            seen.update(expression=expression, timeout=timeout, inspector=inspector, api=command_line_api)
+            return {"target": "inspector", "type": "string", "value": "ok", "description": None}
+
+        out = io.StringIO()
+        with patch.dict(os.environ, {}, clear=False), patch.object(agent, "cdp_eval", evaluate), contextlib.redirect_stdout(out):
+            os.environ.pop("DD_LAUNCH_DIR", None)
+            self.assertEqual(0, agent.main(["--cdp-inspector", url, "12.5", "1 + 1"]))
+        self.assertEqual({"target": "inspector", "type": "string", "value": "ok", "description": None, "ok": True}, json.loads(out.getvalue()))
+        self.assertEqual({"expression": "1 + 1", "timeout": 12.5, "inspector": url, "api": True}, seen)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(0, agent.main(["--cdp-inspector", "ws://example.com:9229/x", "5", "1"]))
+        self.assertEqual("INVALID_REQUEST", json.loads(out.getvalue())["error"]["code"])
+        self.assertEqual(2, agent.main(["--cdp-inspector", url]))
+
+    def test_a_devtools_endpoint_lost_while_sending_is_reported_as_gone(self):
+        class Lost:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def send(self, text):
+                raise BrokenPipeError("closed")
+
+            def close(self):
+                pass
+
+        with patch.object(agent, "WebSocket", Lost), patch.object(
+                agent, "cdp_targets", return_value=[{"title": "SharedJSContext", "webSocketDebuggerUrl": "ws://127.0.0.1:1/x"}]):
+            with self.assertRaises(agent.AgentError) as caught:
+                agent.cdp_eval(str(self.dir), "1")
+        self.assertEqual("DEVTOOLS_UNREACHABLE", caught.exception.code)
+
     def test_cdp_without_a_port(self):
-        os.environ.pop("BL_CDP_PORT", None)
+        os.environ.pop("DD_CDP_PORT", None)
         self.assertEqual("NO_DEVTOOLS", self.ask({"kind": "cdp", "expression": "1"})["error"]["code"])
 
     def test_cdp_eval(self):
@@ -367,6 +498,22 @@ class AgentTest(unittest.TestCase):
         self.assertEqual("SharedJSContext", targets["targets"][0]["title"])
         missing = self.ask({"kind": "cdp", "expression": "1", "target": "Nope"})
         self.assertEqual("NO_TARGET", missing["error"]["code"])
+
+    def test_cdp_eval_on_a_secret_inspector_url(self):
+        server = FakeDevTools({"result": {"result": {"type": "string", "value": "ok"}}})
+        server.start()
+        self.addCleanup(server.server.close)
+        os.environ.pop("DD_CDP_PORT", None)
+        url = "ws://127.0.0.1:%d/0f8fad5b-d9cb-469f-a165-70867728950e" % server.port
+        answer = self.ask({"kind": "cdp", "expression": "require('electron')", "inspector": url, "commandLineApi": True})
+        self.assertTrue(answer["ok"], answer)
+        self.assertEqual("inspector", answer["target"])
+        self.assertTrue(server.seen[0]["params"]["includeCommandLineAPI"])
+
+    def test_cdp_refuses_inspector_urls_without_a_session_id(self):
+        for url in ("ws://127.0.0.1:9229/", "ws://127.0.0.1:9229/json/list", "ws://10.0.0.2:9229/0f8fad5b-d9cb-469f-a165-70867728950e",
+                    "ws://127.0.0.1:80/0f8fad5b-d9cb-469f-a165-70867728950e", "ws://127.0.0.1:9229/0f8fad5b-d9cb-469f-a165-70867728950e/x", 9229):
+            self.assertEqual("INVALID_REQUEST", self.ask({"kind": "cdp", "expression": "1", "inspector": url})["error"]["code"])
 
     def test_steam_selection(self):
         with patch.object(agent, "cdp_eval", return_value={"value": "3180310"}) as evaluate:
@@ -448,7 +595,7 @@ class AgentTest(unittest.TestCase):
     def test_shortcut_state_command_exits_with_the_state(self):
         game_id = str((3333273269 << 32) | 0x02000000)
         launch = self.dir.parent
-        with patch.dict(os.environ, {"BL_LAUNCH_DIR": str(launch)}):
+        with patch.dict(os.environ, {"DD_LAUNCH_DIR": str(launch)}):
             for state, code in (("ready", 0), ("missing", 4), ("not-shortcut", 3), ("loading", 1)):
                 with self.subTest(state=state), patch.object(agent, "steam_shortcut_state", return_value=state) as ask:
                     self.assertEqual(code, agent.main(["--steam-shortcut-state", game_id, "2"]))
@@ -461,6 +608,7 @@ class AgentTest(unittest.TestCase):
         with patch.object(agent, "cdp_eval", return_value={"value": True}) as evaluate:
             self.assertTrue(agent.steam_ready(self.dir))
         self.assertIn("m_bIsInitialized", evaluate.call_args.args[1])
+        self.assertIn("GetServicesInitialized", evaluate.call_args.args[1])
         with patch.object(agent, "cdp_eval", return_value={"value": False}):
             self.assertFalse(agent.steam_ready(self.dir))
 
@@ -478,7 +626,7 @@ class AgentTest(unittest.TestCase):
             agent.steam_clear_pending_interstitial(self.dir, "0")
 
     def test_asleep_command_reports_steams_own_sleep_state(self):
-        with patch.dict(os.environ, {"BL_LAUNCH_DIR": str(self.dir.parent)}):
+        with patch.dict(os.environ, {"DD_LAUNCH_DIR": str(self.dir.parent)}):
             for value, code in (("yes", 0), ("no", 5), ("unknown", 1), (None, 1)):
                 with self.subTest(value=value), patch.object(agent, "cdp_eval", return_value={"value": value}) as ask:
                     self.assertEqual(code, agent.main(["--steam-asleep"]))
@@ -488,7 +636,7 @@ class AgentTest(unittest.TestCase):
                 self.assertEqual(1, agent.main(["--steam-asleep"]))
 
     def test_supports_vr_command_separates_vr_flat_and_unknown_apps(self):
-        with patch.dict(os.environ, {"BL_LAUNCH_DIR": str(self.dir.parent)}):
+        with patch.dict(os.environ, {"DD_LAUNCH_DIR": str(self.dir.parent)}):
             for value, code in ((True, 0), (False, 5), (None, 1)):
                 with self.subTest(value=value), patch.object(agent, "cdp_eval", return_value={"value": value}) as ask:
                     self.assertEqual(code, agent.main(["--steam-supports-vr", "204360"]))
@@ -500,7 +648,7 @@ class AgentTest(unittest.TestCase):
                 self.assertEqual(2, agent.main(["--steam-supports-vr"] + bad))
 
     def test_idle_inhibit_command_reports_whether_steam_reached_the_state(self):
-        with patch.dict(os.environ, {"BL_LAUNCH_DIR": str(self.dir.parent)}):
+        with patch.dict(os.environ, {"DD_LAUNCH_DIR": str(self.dir.parent)}):
             for value, code in ((True, 0), (False, 1), (None, 1)):
                 with self.subTest(value=value), patch.object(agent, "cdp_eval", return_value={"value": value}) as ask:
                     self.assertEqual(code, agent.main(["--steam-idle-inhibit", "on"]))
@@ -522,7 +670,7 @@ class AgentTest(unittest.TestCase):
             self.assertEqual(900, agent.steam_idle_suspend_seconds(self.dir, vpower))
         with patch.object(agent, "cdp_eval", return_value={"value": None}):
             self.assertIsNone(agent.steam_idle_suspend_seconds(self.dir, vpower))
-        with patch.dict(os.environ, {"BL_LAUNCH_DIR": str(self.dir.parent)}), \
+        with patch.dict(os.environ, {"DD_LAUNCH_DIR": str(self.dir.parent)}), \
                 patch.object(agent, "steam_idle_suspend_seconds", return_value=None):
             self.assertEqual(1, agent.main(["--steam-idle-suspend-seconds"]))
 
@@ -536,9 +684,61 @@ class AgentTest(unittest.TestCase):
         self.assertEqual("JS_EXCEPTION", answer["error"]["code"])
         self.assertIn("ReferenceError", answer["error"]["message"])
 
+    def test_request_scans_fall_back_to_short_poll_if_unavailable(self):
+        with patch.object(agent, "request_watch", return_value=-1), patch.object(agent.time, "sleep") as sleep:
+            scans = agent.request_scans(self.dir, 0.1)
+            next(scans)
+            sleep.assert_not_called()
+            next(scans)
+            sleep.assert_called_once_with(0.1)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "needs inotify")
+    def test_request_watch_follows_publication_and_directory_replacement(self):
+        req = self.dir / "req"
+        req.mkdir()
+        hello = self.dir / "hello.json"
+        hello.touch()
+        staged = req / "a.json.tmp"
+        staged.write_text("{}")
+        for publish in (lambda: staged.rename(req / "a.json"), hello.unlink,
+                        lambda: req.rename(self.dir / "old"), lambda: (req / "b.json").write_text("{}")):
+            req.mkdir(exist_ok=True)
+            fd = agent.request_watch(self.dir)
+            self.assertGreaterEqual(fd, 0)
+            try:
+                poll = agent.select.poll()
+                poll.register(fd, agent.select.POLLIN)
+                self.assertEqual([], poll.poll(0))
+                publish()
+                self.assertEqual([(fd, agent.select.POLLIN)], poll.poll(500))
+            finally:
+                os.close(fd)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "needs inotify")
+    def test_request_scans_rearm_after_timeout_and_close_old_descriptor(self):
+        (self.dir / "req").mkdir()
+        with patch.object(agent.select, "poll") as poll:
+            poll.return_value.poll.return_value = []
+            scans = agent.request_scans(self.dir, 0.1)
+            next(scans)
+            poll.return_value.poll.assert_not_called()
+            next(scans)
+            poll.return_value.poll.assert_called_once_with(2000)
+            self.assertEqual(2, poll.return_value.register.call_count)
+            fd = poll.return_value.register.call_args.args[0]
+            scans.close()
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
+    def test_request_watch_checks_invalidation_after_variable_length_names(self):
+        change = struct.pack("iIII16s", 1, 0x80, 1, 16, b"one.json")
+        self.assertFalse(agent.watch_invalidated(change * 2))
+        for mask in (agent.IN_DELETE_SELF, agent.IN_MOVE_SELF, agent.IN_Q_OVERFLOW, agent.IN_IGNORED):
+            self.assertTrue(agent.watch_invalidated(change + struct.pack("iIII", 1, mask, 0, 0)))
+
     def test_serve_answers_request_files(self):
         server = subprocess.Popen([sys.executable, str(SCRIPT), "--no-focus"],
-                                  env=dict(os.environ, BL_LAUNCH_DIR=str(self.dir)),
+                                  env=dict(os.environ, DD_LAUNCH_DIR=str(self.dir)),
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         def stop_server():
             server.terminate()
@@ -560,6 +760,29 @@ class AgentTest(unittest.TestCase):
             time.sleep(0.02)
         self.assertEqual(agent.VERSION, json.loads((agent_dir / "resp" / "a.json").read_text())["version"])
 
+    def test_announcing_again_repairs_an_empty_devtools_port(self):
+        server = subprocess.Popen([sys.executable, str(SCRIPT), "--no-focus"],
+                                  env=dict(os.environ, DD_LAUNCH_DIR=str(self.dir), DD_CDP_PORT="9222"),
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        def stop_server():
+            server.terminate()
+            server.wait(timeout=5)
+        self.addCleanup(stop_server)
+        agent_dir = self.dir / "agent"
+        for _ in range(100):
+            if (agent_dir / "hello.json").exists():
+                break
+            time.sleep(0.02)
+        # what a write that failed part way leaves, then a new session of the app adopting this one
+        (agent_dir / "cdp-port").write_text("")
+        (agent_dir / "hello.json").unlink()
+        for _ in range(200):
+            if (agent_dir / "hello.json").exists():
+                break
+            time.sleep(0.02)
+        self.assertTrue((agent_dir / "hello.json").exists())
+        self.assertEqual("9222", (agent_dir / "cdp-port").read_text().strip())
+
     def test_game_pids_reads_the_steam_environment(self):
         import subprocess
         if not Path("/proc").is_dir():
@@ -572,6 +795,8 @@ class AgentTest(unittest.TestCase):
 
 class SteamKeyboardTest(unittest.TestCase):
     def setUp(self):
+        if _has_signal(36):
+            self.addCleanup(signal.signal, 36, signal.getsignal(36))
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.dir = Path(self.temp.name)
@@ -867,6 +1092,129 @@ const value = subscribe => {
             return e
 
 
+class FocusSnapshotTest(unittest.TestCase):
+    def test_publication_failure_retries_unknown_and_recovers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'focus.json'
+            watcher = agent.FocusWatcher(path)
+            watcher.publish({'focusedApp': 42})
+            write_json = agent.write_json
+            writes = []
+
+            def write(path, value):
+                writes.append(value)
+                if len(writes) == 1:
+                    raise OSError('unavailable')
+                write_json(path, value)
+
+            with patch.object(threading.Thread, 'start'), \
+                 patch.object(watcher.changed, 'wait', side_effect=[True, True, True, StopIteration]), \
+                 patch.object(agent, 'vr_scene_app', return_value=None), \
+                 patch.object(agent, 'focus_snapshot', side_effect=[OSError('unavailable'), OSError('unavailable'), {'focusedApp': 42}]), \
+                 patch.object(agent, 'write_json', side_effect=write), \
+                 patch.object(agent.time, 'sleep'), \
+                 patch.object(agent, 'log'):
+                with self.assertRaises(StopIteration):
+                    watcher.run()
+            self.assertEqual(writes, [{'seq': 2}, {'seq': 2}, {'focusedApp': 42, 'seq': 3}])
+            self.assertEqual(json.loads(path.read_text()), {'focusedApp': 42, 'seq': 3})
+
+    def test_successful_snapshot_write_failure_retries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'focus.json'
+            watcher = agent.FocusWatcher(path)
+            with patch.object(agent, 'write_json', side_effect=OSError('unavailable')), patch.object(agent, 'log'):
+                watcher.publish({'focusedApp': 42})
+            self.assertIsNone(watcher.last)
+            self.assertEqual(watcher.seq, 0)
+            self.assertTrue(watcher.changed.is_set())
+            watcher.publish({'focusedApp': 42})
+            self.assertEqual(json.loads(path.read_text()), {'focusedApp': 42, 'seq': 1})
+
+    def test_collection_failure_invalidates_and_recovery_republishes(self):
+        for error in (OSError('unavailable'), agent.AgentError('X', 'unavailable')):
+            with self.subTest(error=type(error).__name__), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / 'focus.json'
+                watcher = agent.FocusWatcher(path)
+                snapshot = {'focusedApp': 42, 't': 1}
+                watcher.publish(snapshot)
+                observed = []
+
+                def collect():
+                    observed.append(json.loads(path.read_text()))
+                    if len(observed) == 1:
+                        raise error
+                    return dict(snapshot, t=2)
+
+                with patch.object(threading.Thread, 'start'), \
+                     patch.object(watcher.changed, 'wait', side_effect=[True, True, StopIteration]), \
+                     patch.object(agent, 'vr_scene_app', return_value=None), \
+                     patch.object(agent, 'focus_snapshot', side_effect=collect), \
+                     patch.object(agent.time, 'sleep'), \
+                     patch.object(agent, 'log'):
+                    with self.assertRaises(StopIteration):
+                        watcher.run()
+                self.assertEqual(observed, [dict(snapshot, seq=1), {'seq': 2}])
+                self.assertEqual(json.loads(path.read_text()), {'focusedApp': 42, 't': 2, 'seq': 3})
+
+    def test_unchanged_successful_focus_stays_valid(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'focus.json'
+            watcher = agent.FocusWatcher(path)
+            watcher.publish({'focusedApp': 769, 't': 1})
+            with patch.object(agent, 'write_json') as write:
+                watcher.publish({'focusedApp': 769, 't': 100})
+            write.assert_not_called()
+            self.assertEqual(json.loads(path.read_text()), {'focusedApp': 769, 't': 1, 'seq': 1})
+
+
+class DevToolsHttpTest(unittest.TestCase):
+
+    def targets(self, *parts):
+        server = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(server.close)
+
+        def serve():
+            conn, _ = server.accept()
+            with conn:
+                conn.recv(4096)
+                try:
+                    for part in parts:
+                        conn.sendall(part)
+                        time.sleep(0.02)
+                except OSError:
+                    pass
+
+        threading.Thread(target=serve, daemon=True).start()
+        with patch.object(agent, "cdp_port", return_value=server.getsockname()[1]):
+            return agent.cdp_targets(None, timeout=2)
+
+    def failure(self, *parts):
+        with self.assertRaises(agent.AgentError) as caught:
+            self.targets(*parts)
+        return caught.exception.code
+
+    def test_an_answer_split_anywhere_is_read_to_its_length(self):
+        body = json.dumps([{"title": "SharedJSContext"}] * 40).encode()
+        answer = b"HTTP/1.1 200 OK\r\nContent-Length:%d\r\nContent-Type: application/json\r\n\r\n" % len(body) + body
+        for cut in (5, 19, answer.index(b"\r\n\r\n") + 2, len(answer) - 3):
+            with self.subTest(cut):
+                self.assertEqual(len(self.targets(answer[:cut], answer[cut:])), 40)
+
+    def test_without_a_length_the_answer_ends_with_the_connection(self):
+        self.assertEqual(self.targets(b"HTTP/1.1 200 OK\r\n\r\n[1,", b"2]"), [1, 2])
+
+    def test_failed_answers_are_unreachable(self):
+        self.assertEqual(self.failure(b"HTTP/1.1 500 No\r\nContent-Length: 2\r\n\r\n[]"), "DEVTOOLS_UNREACHABLE")
+        self.assertEqual(self.failure(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n[]"), "DEVTOOLS_UNREACHABLE")
+        self.assertEqual(self.failure(b"HTTP/1.1 200"), "DEVTOOLS_UNREACHABLE")
+        self.assertEqual(self.failure(), "DEVTOOLS_UNREACHABLE")
+
+    def test_an_answer_over_the_cap_is_refused(self):
+        part = b"x" * (agent.RESPONSE_CAP // 2 + 1)
+        self.assertEqual(self.failure(b"HTTP/1.1 200 OK\r\n\r\n", part, part), "RESPONSE_TOO_LARGE")
+
+
 class VrFocusTest(unittest.TestCase):
     def test_scene_dashboard_and_external_focus_changes(self):
         focus = agent.VrSceneFocus()
@@ -894,6 +1242,299 @@ class VrFocusTest(unittest.TestCase):
             self.assertIsNone(agent.vr_scene_app(state, root))
             (root / '100/comm').unlink()
             self.assertIsNone(agent.vr_scene_app(state, root))
+
+    @unittest.skipUnless(_has_signal(36), "host does not support signal 36")
+    def test_ignore_profiler_signal_sets_sig_ign_for_signal_36(self):
+        previous = signal.getsignal(36)
+        self.addCleanup(signal.signal, 36, previous)
+        signal.signal(36, signal.SIG_DFL)
+        agent.ignore_profiler_signal()
+        self.assertEqual(signal.SIG_IGN, signal.getsignal(36))
+
+
+X_CLASS = agent.X
+
+
+class Recorder:
+    def __init__(self):
+        self.sent = []
+
+    def sendall(self, data):
+        self.sent.append(data)
+
+
+def shown_window(window, app=7, **more):
+    return dict({"window": window, "appId": app, "map": "viewable", "overrideRedirect": False, "inputOnly": False,
+                 "geometry": [0, 0, 1280, 720]}, **more)
+
+
+class SwitchWindowTest(unittest.TestCase):
+    """gamescope shows the window of an app that opened last: a trainer over its game."""
+
+    def setUp(self):
+        test = self
+        self.writes, self.broken = [], set()
+        self.snap = {"baselayerAppIds": [7, 769], "baselayerWindow": None,
+                     "displays": {":0": [shown_window(1, 769)], ":1": [shown_window(20), shown_window(30)]}}
+
+        class FakeX:
+            root = "root"
+
+            def __init__(self, display):
+                self.display = display
+
+            def cardinals(self, window, name, values):
+                if self.display in test.broken:
+                    raise OSError("X connection closed")
+                test.writes.append((self.display, window, name, values))
+                if (self.display, window) == (":0", "root"):
+                    test.snap["baselayerWindow"] = values[0]
+
+            def bring_forward(self, window):
+                test.raised = (self.display, window)
+
+            def attributes(self, window):
+                pass
+
+            def prop(self, window, name):
+                return [test.focused]
+
+            def close(self):
+                pass
+
+        self.focused = 20
+        self.pin = agent.WindowPin()
+        for patcher in (patch.object(agent, "X", FakeX), patch.object(agent, "PIN", self.pin),
+                        patch.object(agent, "displays", return_value=[":0", ":1"]), patch.object(agent.time, "sleep"),
+                        patch.object(agent, "focus_snapshot", side_effect=lambda: self.snap)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def switch(self, window=20, **more):
+        reply = agent.switch_window(Path("/"), {"window": window, **more})
+        done, self.writes[:] = list(self.writes), []
+        return reply, done
+
+    def steered(self, window):
+        return [(display, "root", "GAMESCOPECTRL_BASELAYER_WINDOW", [window]) for display in (":0", ":1")]
+
+    def test_with_steam_gamescope_is_told_the_window(self):
+        reply, done = self.switch(display=":1")
+        self.assertTrue(reply["switched"])
+        self.assertEqual(done, self.steered(20))
+        self.assertEqual(self.raised, (":1", 20))
+        self.pin.follow(self.snap)
+        self.assertEqual(self.writes, [])
+
+    def test_the_display_is_found_when_it_is_not_given(self):
+        self.switch()
+        self.assertEqual(self.raised, (":1", 20))
+
+    def test_the_answer_says_when_gamescope_shows_another_window(self):
+        self.focused = 30
+        self.assertFalse(self.switch()[0]["switched"])
+
+    def test_steams_own_screen_comes_through_and_the_window_returns(self):
+        self.switch()
+        self.snap["baselayerAppIds"] = [769]
+        self.pin.follow(self.snap)
+        self.assertEqual(self.writes, self.steered(0))
+        self.writes.clear()
+        self.snap["baselayerAppIds"] = [7, 769]
+        self.pin.follow(self.snap)
+        self.assertEqual(self.writes, self.steered(20))
+
+    def test_a_new_window_or_the_end_of_this_one_ends_it(self):
+        for change in (lambda wins: wins.append(shown_window(40)), lambda wins: wins.pop(0)):
+            with self.subTest():
+                self.snap["displays"][":1"] = [shown_window(20), shown_window(30)]
+                self.switch()
+                change(self.snap["displays"][":1"])
+                self.pin.follow(self.snap)
+                self.assertEqual(self.writes, self.steered(0))
+                self.assertIsNone(self.pin.window)
+                self.writes.clear()
+
+    def test_tooltips_and_the_restored_game_do_not_end_it(self):
+        self.snap["displays"][":1"][0]["geometry"] = [0, 0, 160, 24]
+        self.switch()
+        self.snap["displays"][":1"][0]["geometry"] = [0, 0, 1280, 720]
+        self.snap["displays"][":1"].append(shown_window(50, overrideRedirect=True))
+        self.pin.follow(self.snap)
+        self.assertEqual((self.writes, self.pin.window), ([], 20))
+
+    def test_a_dialog_that_was_hidden_ends_it(self):
+        self.snap["displays"][":1"].append(shown_window(40, map="unmapped"))
+        self.switch()
+        self.pin.follow(self.snap)
+        self.assertEqual(self.pin.window, 20)
+        self.snap["displays"][":1"][-1]["map"] = "viewable"
+        self.pin.follow(self.snap)
+        self.assertEqual((self.writes, self.pin.window), (self.steered(0), None))
+
+    def test_a_display_that_does_not_answer_leaves_nothing_behind(self):
+        self.broken.add(":1")
+        with self.assertRaises(OSError):
+            self.switch()
+        self.assertEqual(self.writes[-1], self.steered(0)[0])
+        self.broken.clear()
+        self.snap["displays"][":1"].pop(0)
+        self.pin.follow(self.snap)
+        self.assertEqual((self.writes[-2:], self.pin.window), (self.steered(0), None))
+
+    def test_the_end_is_tried_again(self):
+        self.switch()
+        self.snap["displays"][":1"].append(shown_window(40))
+        self.broken.add(":0")
+        with self.assertRaises(OSError):
+            self.pin.follow(self.snap)
+        self.broken.clear()
+        self.pin.follow(self.snap)
+        self.assertEqual((self.writes, self.pin.window), (self.steered(0), None))
+
+    def test_a_hidden_window_can_be_chosen(self):
+        self.snap["displays"][":1"][0]["map"] = "unmapped"
+        self.switch()
+        self.pin.follow(self.snap)
+        self.snap["displays"][":1"][0]["map"] = "viewable"
+        self.pin.follow(self.snap)
+        self.assertEqual((self.writes, self.pin.window), ([], 20))
+        self.snap["displays"][":1"][0]["map"] = "unmapped"
+        self.pin.follow(self.snap)
+        self.assertIsNone(self.pin.window)
+
+    def test_a_window_that_hides_before_the_first_look_ends_it(self):
+        self.switch()
+        self.snap["displays"][":1"][0]["map"] = "unmapped"
+        self.pin.follow(self.snap)
+        self.assertIsNone(self.pin.window)
+
+    def test_a_change_that_reached_one_display_is_finished(self):
+        self.switch()
+        self.snap["baselayerAppIds"] = [769]
+        self.broken.add(":1")
+        with self.assertRaises(OSError):
+            self.pin.follow(self.snap)
+        self.broken.clear()
+        self.writes.clear()
+        self.pin.follow(self.snap)
+        self.assertEqual((self.writes, self.pin.window), (self.steered(0), 20))
+
+    def test_apps_are_given_back_after_a_switch_that_failed(self):
+        self.snap = {"baselayerAppIds": [], "displays": {":0": [shown_window(20), shown_window(30)]}}
+
+        def fail(x, window):
+            self.broken.add(":0")
+            raise OSError("X connection closed")
+        with patch.object(agent.X, "bring_forward", fail), self.assertRaises(OSError):
+            self.switch()
+        self.broken.clear()
+        self.writes.clear()
+        self.pin.follow(self.snap)
+        self.assertEqual((self.writes, self.pin.window), ([(":0", 30, "STEAM_GAME", [7])], None))
+
+    def test_steams_own_choice_of_a_window_is_left_alone(self):
+        self.switch()
+        self.snap["baselayerWindow"] = 30
+        self.pin.follow(self.snap)
+        self.assertEqual((self.writes, self.pin.window), ([], None))
+
+    def test_without_steam_the_other_windows_give_up_their_app_for_the_time(self):
+        self.snap = {"baselayerAppIds": [], "displays": {":0": [shown_window(20), shown_window(30), shown_window(31, None),
+                                                                shown_window(32, overrideRedirect=True)]}}
+        _, done = self.switch()
+        self.assertEqual(done, [(":0", 30, "STEAM_GAME", [0]), (":0", 31, "STEAM_GAME", [0])])
+        self.snap["displays"][":0"] = [shown_window(20), shown_window(30, 0), shown_window(40)]
+        self.pin.follow(self.snap)
+        self.assertEqual(self.writes, [(":0", 30, "STEAM_GAME", [7])])
+
+    def test_another_switch_starts_from_the_windows_own_apps(self):
+        self.snap = {"baselayerAppIds": [], "displays": {":0": [shown_window(20), shown_window(30)]}}
+        self.switch()
+        _, done = self.switch(30)
+        self.assertEqual(done, [(":0", 30, "STEAM_GAME", [7]), (":0", 20, "STEAM_GAME", [0])])
+
+    def test_the_window_is_mapped_and_raised(self):
+        x = X_CLASS.__new__(X_CLASS)
+        x.s, x.root, x._atoms = Recorder(), 0x900, {"_NET_ACTIVE_WINDOW": 0x1234}
+        x.bring_forward(0x45)
+        self.assertEqual(x.s.sent[0], struct.pack("<BxHI", 8, 2, 0x45))
+        self.assertEqual(struct.unpack("<BBHII", x.s.sent[1][:12]), (25, 0, 11, 0x900, (1 << 19) | (1 << 20)))
+        self.assertEqual(struct.unpack("<BBHII5I", x.s.sent[1][12:])[:6], (33, 32, 0, 0x45, 0x1234, 2))
+
+    def test_bad_requests_are_refused(self):
+        with self.assertRaises(agent.AgentError):
+            agent.switch_window(Path("/"), {"window": 0})
+        with patch.object(agent, "displays", return_value=[]):
+            with self.assertRaises(agent.AgentError):
+                agent.switch_window(Path("/"), {"window": 20})
+        for request in ({"window": 9}, {"window": 20, "display": ":7"}):
+            with self.assertRaises(agent.AgentError):
+                agent.switch_window(Path("/"), request)
+
+
+class RunProgramTest(unittest.TestCase):
+    def test_a_bare_program_name_resolves_in_the_attached_prefix(self):
+        with tempfile.TemporaryDirectory() as steam, \
+             patch.dict(os.environ, {"STEAM_COMPAT_CLIENT_INSTALL_PATH": steam}):
+            found = Path(steam) / "steamapps" / "compatdata" / "123" / "pfx" / "dosdevices" / "c" / "windows" / "system32"
+            found.mkdir(parents=True)
+            (found / "taskmgr.exe").write_bytes(b"")
+            self.assertEqual(agent.resolve_exe(["taskmgr.exe"], None, "123"),
+                             [str(found / "taskmgr.exe")])
+            self.assertEqual(agent.resolve_exe(["/full/path/x.exe"], None, "123"), ["/full/path/x.exe"])
+            self.assertEqual(agent.resolve_exe(["taskmgr.exe"], None, None), ["taskmgr.exe"])
+
+    def test_a_windows_program_that_is_not_there_is_refused(self):
+        with patch.object(agent.os, "access", return_value=True), patch.object(agent.subprocess, "Popen") as started:
+            with self.assertRaises(agent.AgentError):
+                agent.run_launch({"command": "/does/not/exist.exe"})
+            started.assert_not_called()
+
+    def test_the_runner_says_why_a_program_did_not_start(self):
+        with tempfile.TemporaryDirectory() as folder:
+            program, runner = Path(folder) / "a.exe", Path(folder) / "runner"
+            program.write_text("")
+            started = agent.subprocess.Popen
+            for script, reason in (('printf "no Proton" >&$DD_RUNNER_STATUS_FD; exit 69', "no Proton"),
+                                   ('eval "exec $DD_RUNNER_STATUS_FD>&-"; exit 3', None)):
+                runner.write_text("#!/bin/bash\n" + script)
+                runner.chmod(0o755)
+                with patch.object(agent.os, "access", return_value=True), patch.dict(os.environ, {"DD_LAUNCH_DIR": folder}), \
+                     patch.object(agent.subprocess, "Popen", side_effect=lambda argv, **more: started([str(runner)] + argv[1:], **more)):
+                    if reason:
+                        with self.assertRaisesRegex(agent.AgentError, reason):
+                            agent.run_launch({"command": str(program)})
+                    else:
+                        self.assertIn("pid", agent.run_launch({"command": str(program)}))
+
+    def test_the_library_the_game_is_installed_in_comes_first(self):
+        with tempfile.TemporaryDirectory() as steam, tempfile.TemporaryDirectory() as library:
+            for root in (steam, library):
+                found = Path(root) / "steamapps" / "compatdata" / "123" / "pfx" / "drive_c" / "windows" / "system32"
+                found.mkdir(parents=True)
+                (found / "taskmgr.exe").write_bytes(b"")
+            (Path(library) / "steamapps" / "appmanifest_123.acf").write_text('"AppState" { "installdir" "Game" }')
+            (Path(steam) / "steamapps" / "appmanifest_123.acf").write_text("")  # not an installed game
+            (Path(steam) / "steamapps" / "libraryfolders.vdf").write_text('"libraryfolders" { "1" { "path" "%s" } }' % library)
+            with patch.dict(os.environ, {"STEAM_COMPAT_CLIENT_INSTALL_PATH": steam}):
+                self.assertEqual(agent.resolve_exe(["taskmgr.exe"], None, "123"), [str(found / "taskmgr.exe")])
+                # a copy only the other library has belongs to another prefix
+                (found / "taskmgr.exe").unlink()
+                self.assertEqual(agent.resolve_exe(["taskmgr.exe"], None, "123"), ["taskmgr.exe"])
+
+    def test_a_bare_name_resolves_in_a_second_library_and_a_signed_prefix(self):
+        with tempfile.TemporaryDirectory() as steam, tempfile.TemporaryDirectory() as library:
+            os.makedirs(os.path.join(steam, "steamapps"))
+            found = (Path(library) / "steamapps" / "compatdata" / "-1418194900" / "pfx" /
+                     "dosdevices" / "c" / "windows" / "system32")
+            found.mkdir(parents=True)
+            (found / "taskmgr.exe").write_bytes(b"")
+            (Path(steam) / "steamapps" / "libraryfolders.vdf").write_text(
+                '"libraryfolders" { "0" { "path" "%s" } }' % library)
+            with patch.dict(os.environ, {"STEAM_COMPAT_CLIENT_INSTALL_PATH": steam}):
+                self.assertEqual(agent.resolve_exe(["taskmgr.exe"], None, "2876772396"),
+                                 [str(found / "taskmgr.exe")])
 
 
 if __name__ == "__main__":

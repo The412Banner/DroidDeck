@@ -1,5 +1,8 @@
 package com.droiddeck.launcher.hud
 
+import android.graphics.Bitmap
+import android.view.Surface
+
 internal object HudFrames {
     init {
         System.loadLibrary("droiddeckwayland")
@@ -12,4 +15,10 @@ internal object HudFrames {
     @JvmStatic external fun nativeClose(handle: Long)
     @JvmStatic external fun nativePoll(handle: Long, frametimes: LongArray, times: LongArray): Int
     @JvmStatic external fun nativeInfo(handle: Long, info: IntArray): String?
+    /** The size of the buffers [surface] gets from now on, and how the display turns them ([android.view.SurfaceControl] BUFFER_TRANSFORM). */
+    @JvmStatic external fun nativeSetBuffers(surface: Surface, width: Int, height: Int, transform: Int): Boolean
+    /** Shows [behind], which has the size of the buffers, with a line through [points] (x, y, x, y, ...) and its glow. */
+    @JvmStatic external fun nativeDrawGraph(
+        surface: Surface, behind: Bitmap, points: FloatArray, glowWidth: Float, glow: Int, width: Float, color: Int,
+    ): Boolean
 }

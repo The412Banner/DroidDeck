@@ -43,8 +43,7 @@ class StoreDownloadService : Service() {
         val key = intent?.getStringExtra(EXTRA_KEY)
         when (intent?.action) {
             ACTION_PAUSE -> key?.let {
-                DownloadQueue.pause(it)
-                pausedNote(this, it)
+                if (DownloadQueue.pause(it)) pausedNote(this, it)
             }
             ACTION_RESUME -> key?.let {
                 runCatching { getSystemService(NotificationManager::class.java)?.cancel(pausedId(it)) }
@@ -86,7 +85,13 @@ class StoreDownloadService : Service() {
             .setOngoing(true).setOnlyAlertOnce(true)
             .setContentIntent(openDownloads(this, 1))
         if (first == null) return b.setContentText(getString(R.string.stores_notification_waiting)).setProgress(0, 0, true).build()
-        b.setContentText(DownloadNotificationText.line(first, stageName(first.stage), getString(R.string.stores_dl_paused), getString(R.string.stores_dl_queued)))
+        val stage = when {
+            first.verb != DownloadVerb.COPY -> stageName(first.stage)
+            first.stage == DownloadStage.DOWNLOAD -> getString(R.string.stores_stage_copying)
+            first.stage == DownloadStage.MANIFEST -> getString(R.string.stores_stage_preparing_copy)
+            else -> stageName(first.stage)
+        }
+        b.setContentText(DownloadNotificationText.line(first, stage, getString(R.string.stores_dl_paused), getString(R.string.stores_dl_queued), getString(R.string.stores_dl_waiting_network)))
         val fraction = first.stageFraction
         if (fraction >= 0f) b.setProgress(1000, (fraction * 1000).toInt(), false) else b.setProgress(0, 0, true)
         val code = first.key.hashCode()
@@ -241,7 +246,12 @@ class StoreDownloadService : Service() {
             val code = entry.key.hashCode()
             val builder = Notification.Builder(app, DONE_CHANNEL)
                 .setSmallIcon(if (installed) android.R.drawable.stat_sys_download_done else android.R.drawable.stat_notify_error)
-                .setContentTitle(app.getString(if (installed) R.string.stores_notification_installed else R.string.stores_notification_failed, entry.name))
+                .setContentTitle(app.getString(when {
+                    !installed -> R.string.stores_notification_failed
+                    entry.verb == DownloadVerb.COPY -> R.string.stores_notification_copied
+                    entry.verb == DownloadVerb.FETCH -> R.string.stores_notification_downloaded
+                    else -> R.string.stores_notification_installed
+                }, entry.name))
                 .setAutoCancel(true)
                 .setContentIntent(if (installed && gamesKey != null) openPage(app, gamesKey, code + 10) else openDownloads(app, code + 11))
             if (!installed && !entry.error.isNullOrBlank()) {
@@ -255,12 +265,13 @@ class StoreDownloadService : Service() {
 }
 
 object DownloadNotificationText {
-    fun line(d: DownloadEntry, stageName: String, paused: String, queued: String): String {
+    fun line(d: DownloadEntry, stageName: String, paused: String, queued: String, waiting: String = ""): String {
         val parts = ArrayList<String>()
         parts += d.name
         when {
             d.state == DownloadState.PAUSED -> parts += paused
             d.state == DownloadState.QUEUED -> parts += queued
+            d.waitingForNetwork -> parts += waiting
             d.stage == DownloadStage.DOWNLOAD -> {
                 if (d.bytesTotal > 0) { parts += "${d.percent}%"; parts += "${formatBytes(d.bytesDone)}/${formatBytes(d.bytesTotal)}" }
                 if (d.speedBps > 0) parts += formatSpeed(d.speedBps)

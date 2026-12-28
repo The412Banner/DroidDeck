@@ -1,6 +1,8 @@
 pluginManagement {
     repositories {
         google()
+        // Maven Central answers GitHub's shared runners with 429 at busy times.
+        if (System.getenv('CI')) maven { url 'https://maven-central.storage-download.googleapis.com/maven2' }
         mavenCentral()
         gradlePluginPortal()
     }
@@ -8,11 +10,26 @@ pluginManagement {
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
+        def robolectricMirror = providers.gradleProperty('robolectricMavenMirror').orNull
+        if (robolectricMirror) {
+            exclusiveContent {
+                forRepository {
+                    maven {
+                        name = 'robolectricMirror'
+                        url = uri(robolectricMirror)
+                    }
+                }
+                filter { includeGroup 'org.robolectric' }
+            }
+        }
         google()
+        if (System.getenv('CI')) maven { url 'https://maven-central.storage-download.googleapis.com/maven2' }
         mavenCentral()
         maven { url 'https://jitpack.io' }
     }
 }
 
 rootProject.name = "DroidDeck"
-include ':app'
+def xrCoreOnly = providers.gradleProperty('xrCoreOnly').getOrElse('false').toBoolean()
+include ':xr-core'
+if (!xrCoreOnly) include ':app', ':shortcuts'

@@ -225,8 +225,9 @@ class EpicClientTest {
     }
 
     @Test fun launcherVersionComesFromTheRedirect() {
-        val location = "https://content-download-egs.distro.on.epicgames.com/Builds/EGLv2/0.95.2%2Bgfa9ad49/Linux/EpicGamesLauncher-x86_64.AppImage?launcherfilename=EpicGamesLauncher-x86_64.AppImage"
-        assertEquals("0.95.2+gfa9ad49", EpicClientSources.launcherVersion(location))
+        val location = "https://content-download-egs.distro.on.epicgames.com/Builds/EGLv2/0.113.0%2Bg2164614/Linux/EpicGamesLauncher-x86_64.deb?launcherfilename=EpicGamesLauncher-x86_64.deb"
+        assertEquals("0.113.0+g2164614", EpicClientSources.launcherVersion(location))
+        assertTrue(EpicClientSources.LAUNCHER_URL.endsWith("/" + EpicClientSources.LAUNCHER_FILE))
         assertNull(EpicClientSources.launcherVersion("http://content-download-egs.distro.on.epicgames.com/Builds/EGLv2/1.0/Linux/a"))
         assertNull(EpicClientSources.launcherVersion("https://example.com/Builds/EGLv2/..%2F..%2Fetc/Linux/a"))
         assertNull(EpicClientSources.launcherVersion("https://example.com/other/path"))
@@ -256,11 +257,66 @@ class EpicClientTest {
         assertEquals(true, EpicClientSources.etagMatches(file, hex(md5(data))))
     }
 
-    @Test fun appImageMagicIsRequired() {
-        val good = File(tmp.root, "a").apply { writeBytes(byteArrayOf(0x7f, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte(), 2, 1, 1, 0, 'A'.code.toByte(), 'I'.code.toByte(), 2, 0)) }
-        val bad = File(tmp.root, "b").apply { writeBytes(ByteArray(16)) }
-        assertTrue(EpicClientSources.isAppImage(good))
-        assertFalse(EpicClientSources.isAppImage(bad))
+    @Test fun debianPackageMagicIsRequired() {
+        val good = File(tmp.root, "a").apply { writeBytes("!<arch>\ndebian-binary/   0           0     0     100644  4         `\n2.0\n".toByteArray()) }
+        val plainAr = File(tmp.root, "b").apply { writeBytes("!<arch>\ndata.tar.gz/".toByteArray()) }
+        val appImage = File(tmp.root, "c").apply { writeBytes(byteArrayOf(0x7f, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte(), 2, 1, 1, 0, 'A'.code.toByte(), 'I'.code.toByte(), 2, 0)) }
+        val short = File(tmp.root, "d").apply { writeBytes("!<arch>".toByteArray()) }
+        assertTrue(EpicClientSources.isDeb(good))
+        assertFalse(EpicClientSources.isDeb(plainAr))
+        assertFalse(EpicClientSources.isDeb(appImage))
+        assertFalse(EpicClientSources.isDeb(short))
+        assertFalse(EpicClientSources.isDeb(File(tmp.root, "missing")))
+    }
+
+    @Test fun desktopPackagesArePinnedWithAFallbackMirror() {
+        val packages = EpicClientSources.DESKTOP
+        assertTrue(packages.isNotEmpty())
+        assertEquals(packages.size, packages.map { it.file }.toSet().size)
+        assertTrue(packages.any { it.file.startsWith("libwebkit2gtk-4.1-0_") })
+        assertTrue(packages.any { it.file.startsWith("libjavascriptcoregtk-4.1-0_") })
+        assertTrue(packages.any { it.file.startsWith("libgtk-3-0t64_") })
+        packages.forEach { p ->
+            assertTrue(p.path, Regex("^pool/main/[a-z0-9]+/[^/]+/[^/]+_amd64\\.deb$").matches(p.path))
+            assertTrue(p.path, Regex("^[0-9a-f]{64}$").matches(p.sha256))
+            assertTrue(p.path, p.size > 0)
+            assertEquals(listOf(EpicClientSources.DEBIAN + p.path, EpicClientSources.SNAPSHOT + p.path), p.urls)
+            assertTrue(p.urls.all { it.startsWith("https://") && it.endsWith("/" + p.file) })
+        }
+        assertTrue(EpicClientSources.GLES_FILE !in packages.map { it.file })
+    }
+
+    private fun opened(app: android.app.Application, url: String): android.content.Intent? {
+        val reply = com.droiddeck.launcher.stores.StoreLaunchRequests.handle(app, org.json.JSONObject().put("op", "open-url").put("url", url))
+        assertTrue(reply.toString(), reply.getBoolean("ok"))
+        val shadow = org.robolectric.Shadows.shadowOf(app)
+        return generateSequence { shadow.nextStartedActivity }.lastOrNull()
+    }
+
+    @Test fun anActivationPageOpensInsideTheApp() = inSteamSession { app ->
+        for (url in listOf("https://www.epicgames.com/activate", "https://www.epicgames.com/activate?userCode=AB12", "https://epicgames.com/id/activate/")) {
+            val intent = opened(app, url)!!
+            assertEquals(com.droiddeck.launcher.stores.StoreLoginActivity::class.java.name, intent.component?.className)
+            assertEquals(url, intent.getStringExtra(com.droiddeck.launcher.stores.StoreLoginActivity.EXTRA_CLIENT_URL))
+            val flow = EpicClient.loginFlow(url, "agent")!!
+            assertEquals(url, flow.startUrl)
+            assertEquals(url, flow.browserUrl)
+            assertEquals("agent", flow.userAgent)
+            assertFalse(flow.isRedirect(url))
+        }
+    }
+
+    @Test fun everyOtherPageStaysInTheBrowser() = inSteamSession { app ->
+        for (url in listOf(
+            "https://www.epicgames.com/", "https://www.epicgames.com/store/activate", "http://www.epicgames.com/activate",
+            "https://www.epicgames.com.example.org/activate", "https://user@www.epicgames.com/activate", "https://www.epicgames.com:8443/activate",
+            "https://example.org/activate",
+        )) {
+            val intent = opened(app, url)!!
+            assertEquals(android.content.Intent.ACTION_VIEW, intent.action)
+            assertEquals(url, intent.dataString)
+            assertNull(EpicClient.loginFlow(url, "agent"))
+        }
     }
 
     @Test fun signInUrlsMustRedirectToLoopback() {
@@ -285,15 +341,28 @@ class EpicClientTest {
         assertEquals(epicArgs + listOf("-PCStore=EGS", "-log=a b.txt"), updated.args)
         val dropped = EpicClientLibrary.withLaunchArgs(updated, emptyList())
         assertEquals(epicArgs, dropped.args)
-        assertFalse(dropped.extra.containsKey("launchArgs"))
+        assertEquals("", dropped.extra["launchArgs"])
         val reinstalled = first.copy(args = epicArgs)
         assertEquals(epicArgs + "-PCStore=EGS", EpicClientLibrary.withLaunchArgs(reinstalled, listOf("-PCStore=EGS")).args)
-        assertTrue(EpicClientLibrary.withLaunchArgs(installed, emptyList()) === installed)
+        assertFalse(EpicClientLibrary.launchArgsKnown(installed))
+        val without = EpicClientLibrary.withLaunchArgs(installed, emptyList())
+        assertEquals(epicArgs, without.args)
+        assertTrue(EpicClientLibrary.launchArgsKnown(without))
+        assertTrue(EpicClientLibrary.withLaunchArgs(without, emptyList()) === without)
         val own = installed.copy(args = epicArgs + "-PCStore=EGS")
-        assertTrue(EpicClientLibrary.withLaunchArgs(own, listOf("-PCStore=EGS")) === own)
+        assertEquals(own.args, EpicClientLibrary.withLaunchArgs(own, listOf("-PCStore=EGS")).args)
         val ownUpdated = EpicClientLibrary.withLaunchArgs(own, listOf("-PCStore=EGS", "-log=a b.txt"))
         assertEquals(epicArgs + listOf("-PCStore=EGS", "-log=a b.txt"), ownUpdated.args)
         assertEquals(epicArgs + "-PCStore=EGS", EpicClientLibrary.withLaunchArgs(ownUpdated, emptyList()).args)
+    }
+
+    @Test fun argumentsReadForAnEarlierInstallDoNotReachTheNewOne() {
+        val read = com.droiddeck.launcher.stores.StoreGameSidecar(
+            com.droiddeck.launcher.stores.Store.EPIC, "Fig", "Fig Game", exe = "Fig.exe", installVersion = "1", installedAt = 1L,
+        )
+        assertEquals(listOf("-a"), EpicClientLibrary.withLaunchArgsOf(read, read.copy(cloud = false), listOf("-a")).args)
+        for (newer in listOf(read.copy(installVersion = "2"), read.copy(installedAt = 2L)))
+            assertTrue(EpicClientLibrary.withLaunchArgsOf(read, newer, listOf("-a")) === newer)
     }
 
     @Test fun itemsDescribeTheInstallForTheLauncher() {

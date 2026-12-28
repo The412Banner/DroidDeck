@@ -3,11 +3,13 @@ package com.droiddeck.launcher.stores.download
 import android.content.Context
 import android.util.Log
 import com.droiddeck.launcher.session.SessionPrefs
+import com.droiddeck.launcher.stores.StoreInstalls
 import com.droiddeck.launcher.stores.StoresState
 import java.util.concurrent.atomic.AtomicBoolean
 
 object DownloadQueue {
     private const val TAG = "StoreDownloads"
+    private const val REMOVAL_WAIT_MS = 30_000L
 
     interface DownloadJob {
         fun run(handle: JobHandle): String?
@@ -18,6 +20,7 @@ object DownloadQueue {
         val isCancelled: Boolean get() = cancelled.get()
         fun stage(stage: DownloadStage, detail: String = "") = enter(key, stage, stripSpeed(detail))
         fun stageProgress(done: Long, total: Long, items: Int = 0, itemsTotal: Int = 0, bytes: Boolean = false) = stageCount(key, done, total, items, itemsTotal, bytes)
+        fun waitingForNetwork() = update(key) { it.copy(waitingForNetwork = true, speedBps = 0, etaSeconds = -1) }
         fun diskSize(bytes: Long) = update(key) { if (bytes > 0) it.copy(diskBytes = bytes) else it }
         fun progress(bytesDone: Long, bytesTotal: Long, detail: String? = null, @Suppress("UNUSED_PARAMETER") speedBps: Long = -1L) = measure(key, bytesDone, bytesTotal, detail?.let(::stripSpeed))
         fun log(line: String) = StoresState.logLine(line)
@@ -33,9 +36,9 @@ object DownloadQueue {
     private fun enter(key: String, stage: DownloadStage, detail: String) {
         synchronized(lock) {
             val item = items[key] ?: return
-            val moved = item.entry.stage != stage || item.entry.state != DownloadState.RUNNING
+            val moved = item.entry.stage != stage || item.entry.state != DownloadState.RUNNING || item.entry.waitingForNetwork
             transitionLocked(item, stage)
-            item.entry = item.entry.copy(detail = detail.ifEmpty { item.entry.detail }, state = DownloadState.RUNNING)
+            item.entry = item.entry.copy(detail = detail.ifEmpty { item.entry.detail }, state = DownloadState.RUNNING, waitingForNetwork = false)
             publishLocked(progressOnly = !moved)
         }
     }
@@ -44,13 +47,18 @@ object DownloadQueue {
         val e = item.entry
         if (e.stage == stage) return
         item.speedAt = 0L; item.speedBytes = 0L; item.speedEwma = 0.0
-        item.entry = e.copy(
-            stage = stage, stagesPassed = e.stagesPassed or (1 shl e.stage.ordinal), speedBps = 0, etaSeconds = -1,
+        val passed = e.stagesPassed or (1 shl e.stage.ordinal)
+        // Streaming installers (GOG) alternate between DOWNLOAD and INSTALL; the install count lives on across the swaps.
+        val streaming = e.stage in STREAMED && stage in STREAMED && (passed and (1 shl DownloadStage.INSTALL.ordinal)) != 0
+        item.entry = if (streaming) e.copy(stage = stage, stagesPassed = passed, speedBps = 0, etaSeconds = -1)
+        else e.copy(
+            stage = stage, stagesPassed = passed, speedBps = 0, etaSeconds = -1,
             stageDone = 0, stageTotal = 0, stageItems = 0, stageItemsTotal = 0,
         )
     }
 
     private const val SPEED_WINDOW_MS = 3000.0
+    private val STREAMED = setOf(DownloadStage.DOWNLOAD, DownloadStage.INSTALL)
 
     private fun stageCount(key: String, done: Long, total: Long, files: Int, filesTotal: Int, bytes: Boolean) {
         synchronized(lock) {
@@ -87,8 +95,8 @@ object DownloadQueue {
             if (bytesDone >= 0) sample(item, done)
             val speed = item.speedEwma.toLong()
             val eta = if (speed > 0 && total > done) (total - done) / speed else -1L
-            val moved = e.stage != DownloadStage.DOWNLOAD || e.state != DownloadState.RUNNING
-            item.entry = e.copy(state = DownloadState.RUNNING, stage = DownloadStage.DOWNLOAD, bytesDone = done, bytesTotal = total, detail = detail ?: e.detail, speedBps = speed, etaSeconds = eta)
+            val moved = e.stage != DownloadStage.DOWNLOAD || e.state != DownloadState.RUNNING || e.waitingForNetwork
+            item.entry = e.copy(waitingForNetwork = false, state = DownloadState.RUNNING, stage = DownloadStage.DOWNLOAD, bytesDone = done, bytesTotal = total, detail = detail ?: e.detail, speedBps = speed, etaSeconds = eta)
             publishLocked(progressOnly = !moved)
         }
     }
@@ -102,8 +110,65 @@ object DownloadQueue {
     private val lock = Any()
     private val items = LinkedHashMap<String, Item>()
     private val heldPaused = HashSet<String>()
+    private val removing = HashSet<String>()
+    private val cleaningUp = HashMap<String, Int>()
+
+    fun holdForRemoval(key: String): Boolean = synchronized(lock) {
+        val item = items[key]
+        if (item?.entry?.isActive == true || item?.job != null || key in cleaningUp || key in removing) return@synchronized false
+        removing.add(key)
+        true
+    }
+
+    fun releaseRemoval(key: String) { synchronized(lock) { removing.remove(key); (lock as Object).notifyAll() } }
+
+    fun stopForRemoval(context: Context, key: String): Boolean {
+        if (synchronized(lock) { busyLocked(key) }) cancel(context, key)
+        val deadline = android.os.SystemClock.uptimeMillis() + REMOVAL_WAIT_MS
+        return synchronized(lock) {
+            while (true) {
+                val busy = busyLocked(key)
+                if (!busy && key !in cleaningUp && key !in removing) break
+                val left = deadline - android.os.SystemClock.uptimeMillis()
+                if (busy && left <= 0) return@synchronized false
+                (lock as Object).wait(if (busy) left else 0L)
+            }
+            removing.add(key)
+            true
+        }
+    }
+
+    private fun busyLocked(key: String): Boolean = items[key].let { it?.entry?.isActive == true || it?.job != null }
+
+    private fun beginCleanup(key: String): Boolean = synchronized(lock) {
+        if (key in removing) return@synchronized false
+        cleaningUp.merge(key, 1, Int::plus)
+        true
+    }
+
+    private fun holdCleanup(key: String) { synchronized(lock) { cleaningUp.merge(key, 1, Int::plus) } }
+
+    private fun endCleanup(key: String) {
+        synchronized(lock) {
+            cleaningUp.computeIfPresent(key) { _, n -> (n - 1).takeIf { it > 0 } }
+            (lock as Object).notifyAll()
+        }
+    }
+
+    private fun cleanUpLater(context: Context, key: String, name: String, work: () -> Unit) {
+        Thread({
+            try {
+                val deleting = ArrayList<Thread>()
+                try { StoreInstalls.collectingDiscards(deleting, work) } finally { deleting.forEach { it.join() } }
+            } finally {
+                endCleanup(key)
+                advance(context)
+            }
+        }, name).start()
+    }
 
     fun holdPaused(key: String) = synchronized(lock) { heldPaused.add(key) }
+    fun dropHeld(key: String) = synchronized(lock) { heldPaused.remove(key) }
     private var running = 0
 
     fun parallel(context: Context): Int = SessionPrefs.gameStoresParallel(context)
@@ -128,18 +193,39 @@ object DownloadQueue {
 
     fun isActive(key: String): Boolean = entry(key)?.isActive == true
 
-    fun enqueue(context: Context, entry: DownloadEntry, factory: () -> DownloadJob) {
+    fun anyActive(): Boolean = synchronized(lock) { items.values.any { it.entry.isActive } }
+
+    fun enqueue(context: Context, entry: DownloadEntry, factory: () -> DownloadJob) = enqueue(context, entry, {}, factory)
+
+    internal fun enqueue(context: Context, entry: DownloadEntry, remember: () -> Unit, factory: () -> DownloadJob) {
         val app = context.applicationContext
         synchronized(lock) {
+            if (entry.key in removing) { Log.i(TAG, "${entry.key}: being uninstalled"); return }
             items[entry.key]?.let { if (it.entry.isActive) { Log.i(TAG, "${entry.key}: already queued"); return } }
             items.remove(entry.key)
             val state = if (heldPaused.remove(entry.key)) DownloadState.PAUSED else DownloadState.QUEUED
+            remember()
             items[entry.key] = Item(entry.copy(state = state, stage = DownloadStage.MANIFEST, startedAt = System.currentTimeMillis()), factory)
             renumber()
         }
         StoresState.logLine("${entry.store.label}: queued \"${entry.name}\"" + if (entry.bytesTotal > 0) " (${com.droiddeck.launcher.stores.formatBytes(entry.bytesTotal)})" else "")
         publish(app)
         advance(app)
+    }
+
+    // Wait until the queue snapshot has the start boundary before the native
+    // installer can create a publication receipt. Ordinary snapshots stay async.
+    internal fun checkpointXboxStart() {
+        val saved = synchronized(lock) { SavedQueue.save(savedEntriesLocked()) }
+        check(saved?.get() == true) { "Could not save Xbox install progress." }
+    }
+
+    private fun savedEntriesLocked(): List<DownloadEntry> = items.values.mapNotNull { item ->
+        when {
+            item.entry.state == DownloadState.RUNNING && item.cancelled.get() && !item.pauseRequested -> null
+            item.entry.state == DownloadState.RUNNING && item.cancelled.get() && item.pauseRequested -> item.entry.copy(state = DownloadState.PAUSED)
+            else -> item.entry
+        }
     }
 
     fun recordFailed(context: Context, entry: DownloadEntry, error: String, retry: (() -> Unit)? = null) {
@@ -167,24 +253,43 @@ object DownloadQueue {
         StoreDownloadService.ended(app, entry.copy(state = DownloadState.FAILED, error = error), installed = false, gamesKey = null)
     }
 
-    fun pause(key: String) {
-        val item = synchronized(lock) { items[key] } ?: return
+    fun pause(key: String): Boolean {
+        val item = synchronized(lock) { items[key] } ?: return false
         synchronized(lock) {
-            if (!item.entry.interruptible) return
-            if (item.entry.state == DownloadState.QUEUED) { item.entry = item.entry.copy(state = DownloadState.PAUSED, queuePosition = 0); renumber(); publishLocked(); return }
-            if (item.entry.state != DownloadState.RUNNING) return
+            if (!item.entry.interruptible) return false
+            if (item.entry.state == DownloadState.QUEUED) { item.entry = item.entry.copy(state = DownloadState.PAUSED, queuePosition = 0); renumber(); publishLocked(); return true }
+            if (item.entry.state != DownloadState.RUNNING || item.cancelled.get()) return false
             item.pauseRequested = true
             item.cancelled.set(true)
+            SavedQueue.save(savedEntriesLocked())
             item.job?.cancel(deleteFiles = false)
         }
         StoresState.logLine("paused \"${item.entry.name}\"")
+        return true
     }
+
+    /** The queued ones first, so that none starts in the place of a paused running one. False when none was paused. */
+    fun pauseAll(which: (DownloadEntry) -> Boolean): Boolean =
+        synchronized(lock) {
+            items.values.map { it.entry }.filter { it.isActive && which(it) }
+                .sortedBy { it.state != DownloadState.QUEUED }.map { it.key }
+        }.count { pause(it) } > 0
+
+    /** Pauses these when at least one waits for a connection and none is doing anything else; false otherwise. */
+    fun pauseWaiting(which: (DownloadEntry) -> Boolean): Boolean = synchronized(lock) {
+        val running = items.values.map { it.entry }.filter { which(it) && it.state == DownloadState.RUNNING }
+        running.isNotEmpty() && running.all { it.waitingForNetwork } && pauseAll(which)
+    }
+
+    /** False for a paused job, which keeps its files. */
+    internal fun isDiscarded(key: String): Boolean = synchronized(lock) { items[key]?.let { it.cancelled.get() && !it.pauseRequested } == true }
 
     fun resume(context: Context, key: String) {
         val app = context.applicationContext
         val retry: (() -> Unit)?
         synchronized(lock) {
             val item = items[key] ?: return
+            if (key in removing) return
             if (item.entry.state != DownloadState.PAUSED && item.entry.state != DownloadState.FAILED) return
             retry = item.retry
             if (retry == null && item.factory == null) return
@@ -206,36 +311,47 @@ object DownloadQueue {
         val app = context.applicationContext
         val item: Item
         val wasRunning: Boolean
+        var cleanup = false
+        var awaitDeletion: List<Thread> = emptyList()
         synchronized(lock) {
             item = items[key] ?: return
             if (!item.entry.interruptible) return
             wasRunning = item.entry.state == DownloadState.RUNNING
             if (wasRunning) {
+                item.pauseRequested = false
                 item.cancelled.set(true)
-                item.job?.cancel(deleteFiles = true)
+                SavedQueue.save(savedEntriesLocked())
+                val deleting = StoreInstalls.collectingDiscards { runCatching { item.job?.cancel(deleteFiles = true) } }
+                if (deleting.isNotEmpty()) { holdCleanup(key); awaitDeletion = deleting }
             }
             if (!wasRunning) {
+                cleanup = beginCleanup(key)
                 item.entry = item.entry.copy(state = DownloadState.CANCELLED, queuePosition = 0, finishedAt = System.currentTimeMillis())
                 renumber()
                 publishLocked()
             }
         }
-        if (!wasRunning) {
-            Thread({ runCatching { item.factory?.invoke()?.cancel(deleteFiles = true) } }, "store-dl-cancel").start()
+        if (cleanup) {
+            cleanUpLater(app, key, "store-dl-cancel") { runCatching { item.factory?.invoke()?.cancel(deleteFiles = true) } }
         }
+        if (awaitDeletion.isNotEmpty()) cleanUpLater(app, key, "store-dl-cancel-wait") { awaitDeletion.forEach { it.join() } }
         StoresState.logLine("cancelled \"${item.entry.name}\"")
         StoreDownloadService.finish(app, key)
         advance(app)
-        Thread({ Thread.sleep(3000); synchronized(lock) { if (items[key]?.entry?.state == DownloadState.CANCELLED) { items.remove(key); publishLocked() } } }, "store-dl-cancelled").start()
+        Thread({ Thread.sleep(3000); synchronized(lock) { if (items[key]?.entry?.state == DownloadState.CANCELLED) { items.remove(key); publishLocked(save = false) } } }, "store-dl-cancelled").start()
     }
 
     fun clear(context: Context, key: String) {
-        val item = synchronized(lock) { items[key] } ?: return
-        if (item.entry.state == DownloadState.RUNNING || item.entry.state == DownloadState.QUEUED) return
-        if (item.entry.state == DownloadState.FAILED || item.entry.state == DownloadState.PAUSED) {
-            Thread({ runCatching { item.factory?.invoke()?.cancel(deleteFiles = true) } }, "store-dl-clear").start()
+        val item: Item
+        val cleanup: Boolean
+        synchronized(lock) {
+            item = items[key] ?: return
+            if (item.entry.state == DownloadState.RUNNING || item.entry.state == DownloadState.QUEUED) return
+            cleanup = (item.entry.state == DownloadState.FAILED || item.entry.state == DownloadState.PAUSED) && beginCleanup(key)
+            items.remove(key)
+            publishLocked()
         }
-        synchronized(lock) { items.remove(key); publishLocked() }
+        if (cleanup) cleanUpLater(context.applicationContext, key, "store-dl-clear") { runCatching { item.factory?.invoke()?.cancel(deleteFiles = true) } }
         StoreDownloadService.finish(context.applicationContext, key)
     }
 
@@ -275,7 +391,7 @@ object DownloadQueue {
     private var publishPending = false
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
 
-    private fun publishLocked(progressOnly: Boolean = false) {
+    private fun publishLocked(progressOnly: Boolean = false, save: Boolean = !progressOnly) {
         val now = android.os.SystemClock.uptimeMillis()
         if (progressOnly) {
             val wait = lastPublishAt + PROGRESS_PUBLISH_MS - now
@@ -288,7 +404,7 @@ object DownloadQueue {
             }
         }
         lastPublishAt = now
-        if (!progressOnly) SavedQueue.save(items.values.map { it.entry })
+        if (save) SavedQueue.save(savedEntriesLocked())
         val list = items.values.map { it.entry }.sortedByDescending { it.startedAt }
         StoresState.post { StoresState.publishDownloads(list) }
     }
@@ -298,7 +414,7 @@ object DownloadQueue {
             val next: Item
             synchronized(lock) {
                 if (running >= parallel(context)) return
-                next = items.values.firstOrNull { it.entry.state == DownloadState.QUEUED } ?: return
+                next = items.values.firstOrNull { it.entry.state == DownloadState.QUEUED && it.entry.key !in cleaningUp } ?: return
                 running++
                 next.entry = next.entry.copy(state = DownloadState.RUNNING, stage = DownloadStage.MANIFEST, queuePosition = 0)
                 renumber()
@@ -316,9 +432,24 @@ object DownloadQueue {
         var error: String? = null
         try {
             val job = checkNotNull(item.factory).invoke()
-            synchronized(lock) { item.job = job }
-            StoresState.logLine("${item.entry.store.label}: fetching manifest for \"${item.entry.name}\"")
-            result = job.run(handle)
+            val earlyCancel = synchronized(lock) {
+                item.job = job
+                item.cancelled.get()
+            }
+            val deleting = ArrayList<Thread>()
+            try {
+                if (earlyCancel) {
+                    runCatching { job.cancel(deleteFiles = false) }
+                } else {
+                    StoresState.logLine("${item.entry.store.label}: fetching manifest for \"${item.entry.name}\"")
+                }
+                StoreInstalls.collectingDiscards(deleting) { result = job.run(handle) }
+            } finally {
+                if (deleting.isNotEmpty()) {
+                    holdCleanup(item.entry.key)
+                    cleanUpLater(context, item.entry.key, "store-dl-run-discard") { deleting.forEach { it.join() } }
+                }
+            }
             if (result == null && !item.cancelled.get()) error = "install failed"
         } catch (t: Throwable) {
             error = t.message ?: t.javaClass.simpleName
@@ -335,12 +466,14 @@ object DownloadQueue {
             }
             item.job = null
             publishLocked()
+            (lock as Object).notifyAll()
         }
         when (item.entry.state) {
             DownloadState.INSTALLED -> {
                 StoresState.logLine("installed \"${item.entry.name}\" → ${result}")
                 StoresState.notifyLibraryChanged(context)
-                val games = runCatching {
+                // A job from another tab (a Recomps copy or download) opens that tab; a store install opens its game.
+                val games = item.entry.origin?.substringBefore(':') ?: runCatching {
                     com.droiddeck.launcher.frontend.LibraryCache.load(context).firstOrNull { it.gameFiles?.absolutePath == result }?.let { "app:${it.appId}" }
                 }.getOrNull()
                 StoreDownloadService.ended(context, item.entry, installed = true, gamesKey = games)

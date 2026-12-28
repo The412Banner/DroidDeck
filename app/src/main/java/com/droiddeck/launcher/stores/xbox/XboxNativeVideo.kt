@@ -20,32 +20,74 @@ import org.webrtc.VideoSink
 import java.io.File
 import java.util.ArrayDeque
 
-internal class XboxNativeVideo(private val context: Context, eglBase: EglBase, private val log: (String) -> Unit) : VideoSink {
+internal class XboxNativeVideo internal constructor(
+    private val context: Context,
+    private val log: (String) -> Unit,
+    private val releaseEglSurface: (Runnable) -> Unit,
+    private val createEglSurface: (Surface) -> Unit,
+    private val renderFrame: (VideoFrame) -> Unit,
+    private val releaseEgl: () -> Unit,
+    private val openReader: (Int, Int) -> ImageReader = { w, h ->
+        ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 4,
+            HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_GPU_COLOR_OUTPUT)
+    },
+) : VideoSink {
+    constructor(context: Context, eglBase: EglBase, log: (String) -> Unit) : this(
+        context,
+        EglRenderer("xcloud-native").apply { init(eglBase.eglBaseContext, EglBase.CONFIG_RGBA, GlRectDrawer()) },
+        log,
+    )
+
+    private constructor(context: Context, egl: EglRenderer, log: (String) -> Unit) : this(
+        context = context,
+        log = log,
+        releaseEglSurface = { done -> egl.releaseEglSurface(done) },
+        createEglSurface = { surface -> egl.createEglSurface(surface) },
+        renderFrame = { frame -> egl.onFrame(frame) },
+        releaseEgl = { egl.release() },
+    )
     companion object {
         const val FG_OFF = "off"
         const val FG_DDFG = "ddfg"
         const val FG_LSFG = "lsfg"
         const val FG_LSFG3 = "lsfg3"
         const val FG_LSFG4 = "lsfg4"
+        const val FG_ZEROFG = "zerofg"
+        const val FG_ZEROFG3 = "zerofg3"
+        const val FG_ZEROFG4 = "zerofg4"
+        val ALL_MODES = listOf(FG_OFF, FG_DDFG, FG_ZEROFG, FG_ZEROFG3, FG_ZEROFG4, FG_LSFG, FG_LSFG3, FG_LSFG4)
         fun isLsfg(mode: String) = mode == FG_LSFG || mode == FG_LSFG3 || mode == FG_LSFG4
-        fun multiplier(mode: String) = when (mode) { FG_LSFG3 -> 3; FG_LSFG4 -> 4; FG_OFF -> 0; else -> 2 }
-        fun modes(lsfg: Boolean) = if (lsfg) listOf(FG_OFF, FG_DDFG, FG_LSFG, FG_LSFG3, FG_LSFG4) else listOf(FG_OFF, FG_DDFG)
+        fun isZeroFg(mode: String) = mode == FG_ZEROFG || mode == FG_ZEROFG3 || mode == FG_ZEROFG4
+        // Below the stream's 60 fps the real frames alone fill the target, so ZeroFG generates nothing there.
+        fun generates(mode: String, fpsTarget: Int) = mode != FG_OFF && !(isZeroFg(mode) && fpsTarget in 1 until 60)
+        fun multiplier(mode: String) = when (mode) { FG_LSFG3, FG_ZEROFG3 -> 3; FG_LSFG4, FG_ZEROFG4 -> 4; FG_OFF -> 0; else -> 2 }
+        // ZeroFG ships in the app, so it is offered with DDFG; LSFG only once Lossless Scaling is installed.
+        fun modes(lsfg: Boolean) = if (lsfg) ALL_MODES else ALL_MODES.filterNot(::isLsfg)
         fun modeName(mode: String) = when (mode) {
-            FG_DDFG -> "DDFG 2×"; FG_LSFG -> "LSFG 2×"; FG_LSFG3 -> "LSFG 3×"; FG_LSFG4 -> "LSFG 4×"; else -> "Off"
+            FG_DDFG -> "DDFG 2×"; FG_ZEROFG -> "ZeroFG 2×"; FG_ZEROFG3 -> "ZeroFG 3×"; FG_ZEROFG4 -> "ZeroFG 4×"
+            FG_LSFG -> "LSFG 2×"; FG_LSFG3 -> "LSFG 3×"; FG_LSFG4 -> "LSFG 4×"; else -> "Off"
         }
         fun lsfgReady(context: Context) = Lossless.state(context).ready
         private const val SCALE_FIT = 1
         private const val ALIGN_CENTER = 0
     }
 
+    private class RetiredReader(val reader: ImageReader, val images: List<Image>) {
+        fun close() {
+            images.forEach { runCatching { it.close() } }
+            runCatching { reader.close() }
+        }
+    }
+
     private val lock = Any()
-    private val egl = EglRenderer("xcloud-native").apply { init(eglBase.eglBaseContext, EglBase.CONFIG_RGBA, GlRectDrawer()) }
     private val readerThread = HandlerThread("xcloud-frames").apply { start() }
     private val readerHandler = Handler(readerThread.looper)
     private var reader: ImageReader? = null
     private var readerW = 0
     private var readerH = 0
     private val held = ArrayDeque<Image>()
+    private val retiring = LinkedHashSet<RetiredReader>()
+    private var released = false
     private var surface: Surface? = null
     private var attached = false
     @Volatile private var frameGen = FG_OFF
@@ -54,6 +96,7 @@ internal class XboxNativeVideo(private val context: Context, eglBase: EglBase, p
     private var nextDueNs = 0L
     @Volatile var frames = 0L
         private set
+    @Volatile var onFirstFrame: (() -> Unit)? = null
 
     fun setSurface(target: Surface?, width: Int, height: Int, displayRefreshHz: Float) = synchronized(lock) {
         refreshHz = displayRefreshHz
@@ -96,37 +139,55 @@ internal class XboxNativeVideo(private val context: Context, eglBase: EglBase, p
 
     override fun onFrame(frame: VideoFrame) {
         val w = frame.rotatedWidth; val h = frame.rotatedHeight
-        synchronized(lock) { if (w != readerW || h != readerH) startReader(w, h) }
-        egl.onFrame(frame)
+        synchronized(lock) {
+            if (released) return
+            if (w != readerW || h != readerH) startReader(w, h)
+        }
+        renderFrame(frame)
     }
 
     private fun startReader(w: Int, h: Int) {
         val old = reader
-        if (old != null) egl.releaseEglSurface { }
-        held.forEach { runCatching { it.close() } }; held.clear()
-        old?.close()
         readerW = w; readerH = h
-        val next = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 4,
-            HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_GPU_COLOR_OUTPUT)
+        val next = openReader(w, h)
+        val oldHeld = if (held.isEmpty()) emptyList() else ArrayList(held).also { held.clear() }
         next.setOnImageAvailableListener({ r -> onImage(r) }, readerHandler)
         reader = next
-        egl.createEglSurface(next.surface)
+        if (old != null) {
+            old.setOnImageAvailableListener(null, null)
+            val retired = RetiredReader(old, oldHeld)
+            retiring.add(retired)
+            releaseEglSurface(Runnable { closeRetired(retired) })
+        } else {
+            oldHeld.forEach { runCatching { it.close() } }
+        }
+        createEglSurface(next.surface)
         log("native video ${w}x$h")
+    }
+
+    private fun closeRetired(retired: RetiredReader) {
+        val shouldClose = synchronized(lock) { retiring.remove(retired) }
+        if (shouldClose) retired.close()
     }
 
     private fun onImage(r: ImageReader) {
         val image = runCatching { r.acquireLatestImage() }.getOrNull() ?: return
         synchronized(lock) {
-            if (r !== reader) { image.close(); return }
+            if (r !== reader) { runCatching { image.close() }; return }
             val buffer = image.hardwareBuffer
             val now = System.nanoTime()
             val target = fpsTarget
-            val skip = frameGen == FG_OFF && target in 1 until 60 && run {
+            // A target below the stream's 60 fps drops real frames too: ZeroFG only stops
+            // generating at the cap, it never holds back a real frame.
+            val skip = (frameGen == FG_OFF || isZeroFg(frameGen)) && target in 1 until 60 && run {
                 val interval = 1_000_000_000L / target
                 if (nextDueNs == 0L || now - nextDueNs > interval) nextDueNs = now
                 if (now + 4_000_000L < nextDueNs) true else { nextDueNs += interval; false }
             }
-            if (attached && buffer != null && !skip) { WaylandCompositor.nativeStreamFrame(buffer); frames++ }
+            if (attached && buffer != null && !skip) {
+                WaylandCompositor.nativeStreamFrame(buffer); frames++
+                onFirstFrame?.let { onFirstFrame = null; it() }
+            }
             buffer?.close()
             held.addLast(image)
             while (held.size > 2) held.removeFirst().close()
@@ -138,24 +199,37 @@ internal class XboxNativeVideo(private val context: Context, eglBase: EglBase, p
         val mode = when {
             frameGen == FG_DDFG -> FrameGen.Mode(FrameGen.ENGINE_DDFG, 2)
             isLsfg(frameGen) -> FrameGen.Mode(FrameGen.ENGINE_LSFG, multiplier(frameGen))
+            !generates(frameGen, fpsTarget) -> FrameGen.Mode.OFF
+            isZeroFg(frameGen) -> FrameGen.Mode(FrameGen.ENGINE_ZEROFG, multiplier(frameGen))
             else -> FrameGen.Mode.OFF
         }
         val problem = FrameGen.apply(context, mode, cap)
         log("native frame generation: $frameGen, target ${if (fpsTarget > 0) fpsTarget else "screen"} fps" + (problem?.let { " ($it)" } ?: ""))
     }
 
-    fun stats(): FloatArray? = synchronized(lock) { if (attached) WaylandCompositor.nativeFrameGenStats() else null }
+    // No engine running (off, or it failed to start): no rates, so the overlay never shows a stopped engine's last numbers.
+    fun stats(): FloatArray? = synchronized(lock) {
+        if (attached && WaylandCompositor.nativeFrameGenActive()) WaylandCompositor.nativeFrameGenStats() else null
+    }
 
     fun frameGenProblem(): Int = synchronized(lock) { if (attached) WaylandCompositor.nativeFrameGenProblem() else -1 }
 
     fun release() {
-        egl.release()
+        synchronized(lock) { released = true }
+        releaseEgl()
+        val leftover: List<RetiredReader>
+        val activeImages: List<Image>
+        val activeReader: ImageReader?
         synchronized(lock) {
             if (attached) { WaylandCompositor.nativeStreamMode(false); letGo() }
             attached = false; surface = null
-            held.forEach { runCatching { it.close() } }; held.clear()
-            reader?.close(); reader = null
+            leftover = ArrayList(retiring).also { retiring.clear() }
+            activeImages = ArrayList(held).also { held.clear() }
+            activeReader = reader.also { reader = null }
         }
+        leftover.forEach { it.close() }
+        activeImages.forEach { runCatching { it.close() } }
+        activeReader?.let { runCatching { it.close() } }
         readerThread.quitSafely()
     }
 }
