@@ -102,7 +102,11 @@ static inline void *dispatch_key(const void *obj) {
 #define MAX_INSTANCES 8
 #define MAX_DEVICES   16
 #define MAX_TRACK_BUF 1024
-#define MAX_TRACK_IMG 4096
+#define MAX_TRACK_IMG 4096u
+#define IMG_HASH_CAP  8192u
+#define IMG_HASH_MASK (IMG_HASH_CAP - 1u)
+_Static_assert((IMG_HASH_CAP & (IMG_HASH_CAP - 1u)) == 0 && IMG_HASH_CAP >= MAX_TRACK_IMG * 2u,
+               "image hash table capacity must be a power of two at least 2x MAX_TRACK_IMG");
 
 typedef struct {
     void *key;
@@ -328,12 +332,19 @@ typedef struct {
     int64_t last_present_ns;
     XessTimer xess_timer;
 
+    pthread_mutex_t track_mu;
+    int track_mu_init;
+
     SeamBufEnt bufs[MAX_TRACK_BUF];
     int nbufs;
     EarlyMap early_maps[MAX_EARLY_MAPS];
     uint32_t early_map_next;
+    uint64_t seam_buf_mask;
+    uint64_t seam_mem_mask;
+    uint64_t early_mem_mask;
+    int unbound_mailboxes;
 
-    ImgEnt imgs[MAX_TRACK_IMG];
+    ImgEnt *imgs;
     uint32_t img_count;
 } DevCtx;
 
@@ -532,25 +543,98 @@ static DevCtx *find_dev_nolock(const void *obj) {
     return NULL;
 }
 
+static inline uint64_t seam_bloom_bits(uint64_t handle) {
+    uint64_t h = handle * 0x9E3779B97F4A7C15ULL;
+    return (1ULL << ((h >> 58) & 63u)) | (1ULL << ((h >> 52) & 63u));
+}
+
+static void sync_seam_masks_locked(DevCtx *d) {
+    uint64_t bm = 0, mm = 0, em = 0;
+    int unbound = 0;
+    for (int i = 0; i < d->nbufs; i++) {
+        bm |= seam_bloom_bits((uint64_t)(uintptr_t)d->bufs[i].buf);
+        if (d->bufs[i].mem != VK_NULL_HANDLE)
+            mm |= seam_bloom_bits((uint64_t)(uintptr_t)d->bufs[i].mem);
+        else if (d->bufs[i].kind == 1)
+            unbound++;
+    }
+    for (int i = 0; i < MAX_EARLY_MAPS; i++) {
+        if (d->early_maps[i].mem != VK_NULL_HANDLE)
+            em |= seam_bloom_bits((uint64_t)(uintptr_t)d->early_maps[i].mem);
+    }
+    __atomic_store_n(&d->seam_buf_mask, bm, __ATOMIC_RELEASE);
+    __atomic_store_n(&d->seam_mem_mask, mm, __ATOMIC_RELEASE);
+    __atomic_store_n(&d->early_mem_mask, em, __ATOMIC_RELEASE);
+    __atomic_store_n(&d->unbound_mailboxes, unbound, __ATOMIC_RELEASE);
+}
+
+static inline uint32_t img_hash_slot(VkImage img) {
+    uint64_t h = (uint64_t)(uintptr_t)img * 0x9E3779B97F4A7C15ULL;
+    return (uint32_t)((h ^ (h >> 32)) & IMG_HASH_MASK);
+}
+
+static const ImgEnt *img_hash_find_locked(const DevCtx *d, VkImage img) {
+    if (!d->imgs || img == VK_NULL_HANDLE || d->img_count == 0) return NULL;
+    for (uint32_t i = img_hash_slot(img);; i = (i + 1u) & IMG_HASH_MASK) {
+        if (d->imgs[i].img == img) return &d->imgs[i];
+        if (d->imgs[i].img == VK_NULL_HANDLE) return NULL;
+    }
+}
+
+static void img_hash_put_locked(DevCtx *d, VkImage img, VkFormat fmt, uint32_t w, uint32_t h,
+                                VkImageUsageFlags usage) {
+    if (!d->imgs || img == VK_NULL_HANDLE) return;
+    for (uint32_t i = img_hash_slot(img);; i = (i + 1u) & IMG_HASH_MASK) {
+        if (d->imgs[i].img == img) {
+            d->imgs[i] = (ImgEnt){img, fmt, w, h, usage};
+            return;
+        }
+        if (d->imgs[i].img == VK_NULL_HANDLE) {
+            if (d->img_count < MAX_TRACK_IMG) {
+                d->imgs[i] = (ImgEnt){img, fmt, w, h, usage};
+                d->img_count++;
+            }
+            return;
+        }
+    }
+}
+
+static void img_hash_del_locked(DevCtx *d, VkImage img) {
+    if (!d->imgs || img == VK_NULL_HANDLE || d->img_count == 0) return;
+    uint32_t hole = img_hash_slot(img);
+    for (;; hole = (hole + 1u) & IMG_HASH_MASK) {
+        if (d->imgs[hole].img == img) break;
+        if (d->imgs[hole].img == VK_NULL_HANDLE) return;
+    }
+    for (uint32_t cur = (hole + 1u) & IMG_HASH_MASK; d->imgs[cur].img != VK_NULL_HANDLE;
+         cur = (cur + 1u) & IMG_HASH_MASK) {
+        uint32_t home = img_hash_slot(d->imgs[cur].img);
+        if (((hole - home) & IMG_HASH_MASK) < ((cur - home) & IMG_HASH_MASK)) {
+            d->imgs[hole] = d->imgs[cur];
+            hole = cur;
+        }
+    }
+    d->imgs[hole].img = VK_NULL_HANDLE;
+    d->img_count--;
+}
+
 int wl_fsr4_lookup_image_info(VkDevice dev, VkImage img,
                               VkFormat *out_fmt, uint32_t *out_w, uint32_t *out_h,
                               VkImageUsageFlags *out_usage) {
     int found = 0;
-    pthread_mutex_lock(&g_mu);
-    DevCtx *d = find_dev_locked(dev);
-    if (d) {
-        for (uint32_t i = 0; i < d->img_count; i++) {
-            if (d->imgs[i].img == img) {
-                if (out_fmt) *out_fmt = d->imgs[i].fmt;
-                if (out_w) *out_w = d->imgs[i].w;
-                if (out_h) *out_h = d->imgs[i].h;
-                if (out_usage) *out_usage = d->imgs[i].usage;
-                found = 1;
-                break;
-            }
+    DevCtx *d = find_dev_nolock(dev);
+    if (d && d->track_mu_init && img != VK_NULL_HANDLE) {
+        pthread_mutex_lock(&d->track_mu);
+        const ImgEnt *e = img_hash_find_locked(d, img);
+        if (e) {
+            if (out_fmt) *out_fmt = e->fmt;
+            if (out_w) *out_w = e->w;
+            if (out_h) *out_h = e->h;
+            if (out_usage) *out_usage = e->usage;
+            found = 1;
         }
+        pthread_mutex_unlock(&d->track_mu);
     }
-    pthread_mutex_unlock(&g_mu);
     return found;
 }
 
@@ -1768,7 +1852,11 @@ static VkResult VKAPI_CALL hook_vkCreateDevice(VkPhysicalDevice pd,
     if (r != VK_SUCCESS) return r;
 
     DevCtx *d = (DevCtx *)calloc(1, sizeof *d);
-    if (!d) return refuse_device(next_gdpa, pDevice, pAllocator, VK_ERROR_OUT_OF_HOST_MEMORY);
+    if (d) d->imgs = (ImgEnt *)calloc(IMG_HASH_CAP, sizeof *d->imgs);
+    if (!d || !d->imgs) {
+        free(d);
+        return refuse_device(next_gdpa, pDevice, pAllocator, VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
     d->key = dispatch_key(*pDevice);
     d->device = *pDevice;
     d->phys_dev = pd;
@@ -1803,6 +1891,8 @@ static VkResult VKAPI_CALL hook_vkCreateDevice(VkPhysicalDevice pd,
     #undef LOAD_DEV
     pthread_mutex_init(&d->pacer.mu, NULL);
     d->pacer.mu_init = 1;
+    pthread_mutex_init(&d->track_mu, NULL);
+    d->track_mu_init = 1;
 
     WlVkDispatch *v = &d->disp;
     v->instance = ic ? ic->instance : VK_NULL_HANDLE;
@@ -1899,6 +1989,8 @@ static VkResult VKAPI_CALL hook_vkCreateDevice(VkPhysicalDevice pd,
         xess_timer_destroy(&d->xess_timer, &d->disp);
         if (d->pipe) wl_fsr4_pipe_destroy(d->pipe);
         wl_retire_destroy(d->retire);
+        if (d->track_mu_init) pthread_mutex_destroy(&d->track_mu);
+        free(d->imgs);
         pthread_mutex_destroy(&d->pacer.mu);
         free(d);
         return refuse_device(next_gdpa, pDevice, pAllocator, VK_ERROR_INITIALIZATION_FAILED);
@@ -2053,6 +2145,12 @@ static void VKAPI_CALL hook_vkDestroyDevice(VkDevice device, const VkAllocationC
             pthread_mutex_destroy(&d->pacer.mu);
             d->pacer.mu_init = 0;
         }
+        if (d->track_mu_init) {
+            pthread_mutex_destroy(&d->track_mu);
+            d->track_mu_init = 0;
+        }
+        free(d->imgs);
+        d->imgs = NULL;
         wl_adpf_close(&d->adpf);
         if (d->DestroyDevice) d->DestroyDevice(device, pAllocator);
         free(d);
@@ -2062,10 +2160,8 @@ static void VKAPI_CALL hook_vkDestroyDevice(VkDevice device, const VkAllocationC
 // ---- Buffer / Memory / Image tracking + Seam Doorbell ----
 static VkResult VKAPI_CALL hook_vkCreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
                                                const VkAllocationCallbacks *pAllocator, VkBuffer *pBuffer) {
-    pthread_mutex_lock(&g_mu);
-    DevCtx *d = find_dev_locked(device);
+    DevCtx *d = find_dev_nolock(device);
     PFN_vkCreateBuffer down = d ? d->CreateBuffer : NULL;
-    pthread_mutex_unlock(&g_mu);
     if (!down) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult r = down(device, pCreateInfo, pAllocator, pBuffer);
     if (r == VK_SUCCESS && d && pCreateInfo && pBuffer) {
@@ -2086,32 +2182,37 @@ static VkResult VKAPI_CALL hook_vkCreateBuffer(VkDevice device, const VkBufferCr
             static __thread VkBuffer t_mailbox_buf;
             VkBuffer pair = (kind == 2 && t_mailbox_dev == device) ? t_mailbox_buf : VK_NULL_HANDLE;
             if (kind == 1) { t_mailbox_dev = device; t_mailbox_buf = *pBuffer; }
-            pthread_mutex_lock(&g_mu);
+            pthread_mutex_lock(&d->track_mu);
             if (d->nbufs < MAX_TRACK_BUF) {
                 d->bufs[d->nbufs++] = (SeamBufEnt){*pBuffer, VK_NULL_HANDLE, NULL, pCreateInfo->size, pCreateInfo->usage, kind, pair};
+                sync_seam_masks_locked(d);
             } else if (!full_logged) {
                 full_logged = 1;
                 F4_LOGW("seam buffer table full (%d): a bridge buffer is not tracked", MAX_TRACK_BUF);
             }
-            pthread_mutex_unlock(&g_mu);
+            pthread_mutex_unlock(&d->track_mu);
         }
     }
     return r;
 }
 
 static void VKAPI_CALL hook_vkDestroyBuffer(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks *pAllocator) {
-    pthread_mutex_lock(&g_mu);
-    DevCtx *d = find_dev_locked(device);
+    DevCtx *d = find_dev_nolock(device);
     PFN_vkDestroyBuffer down = d ? d->DestroyBuffer : NULL;
-    if (d) {
-        for (int i = 0; i < d->nbufs; i++) {
-            if (d->bufs[i].buf == buffer) {
-                d->bufs[i] = d->bufs[--d->nbufs];
-                break;
+    if (d && buffer != VK_NULL_HANDLE) {
+        uint64_t bbits = seam_bloom_bits((uint64_t)(uintptr_t)buffer);
+        if ((__atomic_load_n(&d->seam_buf_mask, __ATOMIC_ACQUIRE) & bbits) == bbits) {
+            pthread_mutex_lock(&d->track_mu);
+            for (int i = 0; i < d->nbufs; i++) {
+                if (d->bufs[i].buf == buffer) {
+                    d->bufs[i] = d->bufs[--d->nbufs];
+                    sync_seam_masks_locked(d);
+                    break;
+                }
             }
+            pthread_mutex_unlock(&d->track_mu);
         }
     }
-    pthread_mutex_unlock(&g_mu);
     if (down) down(device, buffer, pAllocator);
 }
 
@@ -2122,6 +2223,7 @@ static void remember_early_map_locked(DevCtx *d, VkDeviceMemory mem, VkDeviceSiz
     }
     if (!slot) slot = &d->early_maps[d->early_map_next++ % MAX_EARLY_MAPS];
     *slot = (EarlyMap){mem, offset, size, ptr};
+    sync_seam_masks_locked(d);
 }
 
 static void *take_early_map_locked(DevCtx *d, VkDeviceMemory mem, VkDeviceSize bind_offset, VkDeviceSize bytes) {
@@ -2137,103 +2239,110 @@ static void *take_early_map_locked(DevCtx *d, VkDeviceMemory mem, VkDeviceSize b
 }
 
 static VkResult VKAPI_CALL hook_vkBindBufferMemory(VkDevice device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset) {
-    pthread_mutex_lock(&g_mu);
-    DevCtx *d = find_dev_locked(device);
+    DevCtx *d = find_dev_nolock(device);
     PFN_vkBindBufferMemory down = d ? d->BindBufferMemory : NULL;
-    pthread_mutex_unlock(&g_mu);
     if (!down) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult r = down(device, buffer, memory, offset);
-    if (r == VK_SUCCESS && d) {
-        pthread_mutex_lock(&g_mu);
-        for (int i = 0; i < d->nbufs; i++) {
-            if (d->bufs[i].buf == buffer) {
-                d->bufs[i].mem = memory;
-                if (d->bufs[i].kind == 1 && !d->bufs[i].mapped)
-                    d->bufs[i].mapped = take_early_map_locked(d, memory, offset, d->bufs[i].size);
-                break;
+    if (r == VK_SUCCESS && d && buffer != VK_NULL_HANDLE) {
+        uint64_t bbits = seam_bloom_bits((uint64_t)(uintptr_t)buffer);
+        if ((__atomic_load_n(&d->seam_buf_mask, __ATOMIC_ACQUIRE) & bbits) == bbits) {
+            pthread_mutex_lock(&d->track_mu);
+            for (int i = 0; i < d->nbufs; i++) {
+                if (d->bufs[i].buf == buffer) {
+                    d->bufs[i].mem = memory;
+                    if (d->bufs[i].kind == 1 && !d->bufs[i].mapped)
+                        d->bufs[i].mapped = take_early_map_locked(d, memory, offset, d->bufs[i].size);
+                    sync_seam_masks_locked(d);
+                    break;
+                }
             }
+            pthread_mutex_unlock(&d->track_mu);
         }
-        pthread_mutex_unlock(&g_mu);
     }
     return r;
 }
 
 static VkResult VKAPI_CALL hook_vkMapMemory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset,
                                             VkDeviceSize size, VkMemoryMapFlags flags, void **ppData) {
-    pthread_mutex_lock(&g_mu);
-    DevCtx *d = find_dev_locked(device);
+    DevCtx *d = find_dev_nolock(device);
     PFN_vkMapMemory down = d ? d->MapMemory : NULL;
-    pthread_mutex_unlock(&g_mu);
     if (!down) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult r = down(device, memory, offset, size, flags, ppData);
-    if (r == VK_SUCCESS && d && ppData && *ppData) {
-        pthread_mutex_lock(&g_mu);
-        int bound = 0, unbound_mailbox = 0;
-        for (int i = 0; i < d->nbufs; i++) {
-            if (d->bufs[i].kind != 1) continue;
-            if (d->bufs[i].mem == memory) {
-                d->bufs[i].mapped = *ppData;
-                bound = 1;
-            } else if (d->bufs[i].mem == VK_NULL_HANDLE) {
-                unbound_mailbox = 1;
+    if (r == VK_SUCCESS && d && ppData && *ppData && memory != VK_NULL_HANDLE) {
+        uint64_t mbits = seam_bloom_bits((uint64_t)(uintptr_t)memory);
+        if ((__atomic_load_n(&d->seam_mem_mask, __ATOMIC_ACQUIRE) & mbits) == mbits ||
+            (size == WLFSR4_MAILBOX_BYTES && __atomic_load_n(&d->unbound_mailboxes, __ATOMIC_ACQUIRE) > 0)) {
+            pthread_mutex_lock(&d->track_mu);
+            int bound = 0, unbound_mailbox = 0;
+            for (int i = 0; i < d->nbufs; i++) {
+                if (d->bufs[i].kind != 1) continue;
+                if (d->bufs[i].mem == memory) {
+                    d->bufs[i].mapped = *ppData;
+                    bound = 1;
+                } else if (d->bufs[i].mem == VK_NULL_HANDLE) {
+                    unbound_mailbox = 1;
+                }
             }
+            if (!bound && unbound_mailbox && size == WLFSR4_MAILBOX_BYTES)
+                remember_early_map_locked(d, memory, offset, size, *ppData);
+            pthread_mutex_unlock(&d->track_mu);
         }
-        if (!bound && unbound_mailbox && size == WLFSR4_MAILBOX_BYTES) remember_early_map_locked(d, memory, offset, size, *ppData);
-        pthread_mutex_unlock(&g_mu);
     }
     return r;
 }
 
 static void VKAPI_CALL hook_vkUnmapMemory(VkDevice device, VkDeviceMemory memory) {
-    pthread_mutex_lock(&g_mu);
-    DevCtx *d = find_dev_locked(device);
+    DevCtx *d = find_dev_nolock(device);
     PFN_vkUnmapMemory down = d ? d->UnmapMemory : NULL;
-    if (d) {
-        for (int i = 0; i < d->nbufs; i++) {
-            if (d->bufs[i].mem == memory) d->bufs[i].mapped = NULL;
-        }
-        for (int i = 0; i < MAX_EARLY_MAPS; i++) {
-            if (d->early_maps[i].mem == memory) memset(&d->early_maps[i], 0, sizeof d->early_maps[i]);
+    if (d && memory != VK_NULL_HANDLE) {
+        uint64_t mbits = seam_bloom_bits((uint64_t)(uintptr_t)memory);
+        uint64_t combined = __atomic_load_n(&d->seam_mem_mask, __ATOMIC_ACQUIRE) |
+                            __atomic_load_n(&d->early_mem_mask, __ATOMIC_ACQUIRE);
+        if ((combined & mbits) == mbits) {
+            pthread_mutex_lock(&d->track_mu);
+            int changed = 0;
+            for (int i = 0; i < d->nbufs; i++) {
+                if (d->bufs[i].mem == memory) d->bufs[i].mapped = NULL;
+            }
+            for (int i = 0; i < MAX_EARLY_MAPS; i++) {
+                if (d->early_maps[i].mem == memory) {
+                    memset(&d->early_maps[i], 0, sizeof d->early_maps[i]);
+                    changed = 1;
+                }
+            }
+            if (changed) sync_seam_masks_locked(d);
+            pthread_mutex_unlock(&d->track_mu);
         }
     }
-    pthread_mutex_unlock(&g_mu);
     if (down) down(device, memory);
 }
 
 static VkResult VKAPI_CALL hook_vkCreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
                                               const VkAllocationCallbacks *pAllocator, VkImage *pImage) {
-    pthread_mutex_lock(&g_mu);
-    DevCtx *d = find_dev_locked(device);
+    DevCtx *d = find_dev_nolock(device);
     PFN_vkCreateImage down = d ? d->CreateImage : NULL;
-    pthread_mutex_unlock(&g_mu);
     if (!down) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult r = down(device, pCreateInfo, pAllocator, pImage);
-    if (r == VK_SUCCESS && d && pCreateInfo && pImage) {
-        pthread_mutex_lock(&g_mu);
-        if (d->img_count < MAX_TRACK_IMG) {
-            d->imgs[d->img_count++] = (ImgEnt){*pImage, pCreateInfo->format, pCreateInfo->extent.width, pCreateInfo->extent.height, pCreateInfo->usage};
-        }
-        pthread_mutex_unlock(&g_mu);
+    if (r == VK_SUCCESS && d && pCreateInfo && pImage && *pImage != VK_NULL_HANDLE) {
+        pthread_mutex_lock(&d->track_mu);
+        img_hash_put_locked(d, *pImage, pCreateInfo->format, pCreateInfo->extent.width,
+                            pCreateInfo->extent.height, pCreateInfo->usage);
+        pthread_mutex_unlock(&d->track_mu);
     }
     return r;
 }
 
 static void VKAPI_CALL hook_vkDestroyImage(VkDevice device, VkImage image, const VkAllocationCallbacks *pAllocator) {
-    pthread_mutex_lock(&g_mu);
-    DevCtx *d = find_dev_locked(device);
+    DevCtx *d = find_dev_nolock(device);
     PFN_vkDestroyImage down = d ? d->DestroyImage : NULL;
     WlFsr4Pipeline *pipe = d ? d->pipe : NULL;
-    if (d) {
-        for (uint32_t i = 0; i < d->img_count; i++) {
-            if (d->imgs[i].img == image) {
-                d->imgs[i] = d->imgs[--d->img_count];
-                break;
-            }
-        }
+    if (d && image != VK_NULL_HANDLE) {
+        pthread_mutex_lock(&d->track_mu);
+        img_hash_del_locked(d, image);
+        pthread_mutex_unlock(&d->track_mu);
+        // Without track_mu: a dispatch holds the pipeline lock and then takes track_mu.
+        if (pipe) wl_fsr4_pipe_forget_image(pipe, image);
     }
-    pthread_mutex_unlock(&g_mu);
-    // Without g_mu: a dispatch holds the pipeline lock and then takes g_mu.
-    if (pipe) wl_fsr4_pipe_forget_image(pipe, image);
     if (down) down(device, image, pAllocator);
 }
 
@@ -2260,42 +2369,52 @@ static int frame_copy_forbidden(VkDevice dev, const WlFsr4FrameDesc *f) {
 
 static void VKAPI_CALL hook_vkCmdUpdateBuffer(VkCommandBuffer cb, VkBuffer dstBuffer,
                                               VkDeviceSize dstOffset, VkDeviceSize dataSize, const void *pData) {
-    pthread_mutex_lock(&g_mu);
-    DevCtx *d = find_dev_locked(cb);
+    DevCtx *d = find_dev_nolock(cb);
     PFN_vkCmdUpdateBuffer down = d ? d->CmdUpdateBuffer : NULL;
+    if (!d || dstOffset != 0 || dataSize != sizeof(WlFsr4DoorbellPayload) || !pData) {
+        if (down) down(cb, dstBuffer, dstOffset, dataSize, pData);
+        return;
+    }
+    const WlFsr4DoorbellPayload *pay = (const WlFsr4DoorbellPayload *)pData;
+    if (pay->magic != WLFSR4_DOORBELL_MAGIC && pay->magic != WLFSR4_HELLO_MAGIC && pay->magic != WLFSR4_TELEMETRY_MAGIC) {
+        if (down) down(cb, dstBuffer, dstOffset, dataSize, pData);
+        return;
+    }
+    uint64_t bbits = seam_bloom_bits((uint64_t)(uintptr_t)dstBuffer);
+    if (dstBuffer == VK_NULL_HANDLE || (__atomic_load_n(&d->seam_buf_mask, __ATOMIC_ACQUIRE) & bbits) != bbits) {
+        if (down) down(cb, dstBuffer, dstOffset, dataSize, pData);
+        return;
+    }
+
     WlFsr4Mailbox *mbox = NULL;
     int is_marker = 0;
-    if (d && dstOffset == 0 && dataSize == sizeof(WlFsr4DoorbellPayload) && pData) {
-        const WlFsr4DoorbellPayload *pay = (const WlFsr4DoorbellPayload *)pData;
-        if (pay->magic == WLFSR4_DOORBELL_MAGIC || pay->magic == WLFSR4_HELLO_MAGIC || pay->magic == WLFSR4_TELEMETRY_MAGIC) {
-            // Several bridges in one game (Bright Memory: Infinite loads the NGX and XeSS bridges) each have a
-            // mailbox: take the one paired with this marker, else the one whose slot holds this doorbell's seq,
-            // else the last one (the only one in most games).
-            VkBuffer pair = VK_NULL_HANDLE;
-            WlFsr4Mailbox *by_seq = NULL, *last = NULL, *paired = NULL;
-            for (int i = 0; i < d->nbufs; i++) {
-                if (d->bufs[i].buf == dstBuffer && d->bufs[i].kind == 2) {
-                    is_marker = 1;
-                    pair = d->bufs[i].pair;
-                }
-            }
-            for (int i = 0; is_marker && i < d->nbufs; i++) {
-                if (d->bufs[i].kind != 1 || !d->bufs[i].mapped) continue;
-                WlFsr4Mailbox *cand = (WlFsr4Mailbox *)d->bufs[i].mapped;
-                if (cand->magic != WLFSR4_MAILBOX_MAGIC) continue;
-                last = cand;
-                if (pair != VK_NULL_HANDLE && d->bufs[i].buf == pair) paired = cand;
-                if (cand->slots[pay->seq % WLFSR4_SLOTS].seq == pay->seq) by_seq = cand;
-            }
-            mbox = paired ? paired : (by_seq ? by_seq : last);
+    pthread_mutex_lock(&d->track_mu);
+    // Several bridges in one game (Bright Memory: Infinite loads the NGX and XeSS bridges) each have a
+    // mailbox: take the one paired with this marker, else the one whose slot holds this doorbell's seq,
+    // else the last one (the only one in most games).
+    VkBuffer pair = VK_NULL_HANDLE;
+    WlFsr4Mailbox *by_seq = NULL, *last = NULL, *paired = NULL;
+    for (int i = 0; i < d->nbufs; i++) {
+        if (d->bufs[i].buf == dstBuffer && d->bufs[i].kind == 2) {
+            is_marker = 1;
+            pair = d->bufs[i].pair;
         }
     }
-    pthread_mutex_unlock(&g_mu);
+    for (int i = 0; is_marker && i < d->nbufs; i++) {
+        if (d->bufs[i].kind != 1 || !d->bufs[i].mapped) continue;
+        WlFsr4Mailbox *cand = (WlFsr4Mailbox *)d->bufs[i].mapped;
+        if (cand->magic != WLFSR4_MAILBOX_MAGIC) continue;
+        last = cand;
+        if (pair != VK_NULL_HANDLE && d->bufs[i].buf == pair) paired = cand;
+        if (cand->slots[pay->seq % WLFSR4_SLOTS].seq == pay->seq) by_seq = cand;
+    }
+    mbox = paired ? paired : (by_seq ? by_seq : last);
+    pthread_mutex_unlock(&d->track_mu);
 
     // Without a pipeline nothing is recorded and the bridge copies the frame itself; it is told not to when that copy
     // would be invalid.
-    if (is_marker && mbox && d && !d->pipe && ((const WlFsr4DoorbellPayload *)pData)->magic == WLFSR4_DOORBELL_MAGIC) {
-        uint64_t seq = ((const WlFsr4DoorbellPayload *)pData)->seq;
+    if (is_marker && mbox && d && !d->pipe && pay->magic == WLFSR4_DOORBELL_MAGIC) {
+        uint64_t seq = pay->seq;
         WlFsr4FrameDesc frame = mbox->slots[seq % WLFSR4_SLOTS];
         if (frame_copy_forbidden(d->device, &frame)) {
             __atomic_store_n(&mbox->last_status, 3u, __ATOMIC_RELAXED);
@@ -2305,7 +2424,6 @@ static void VKAPI_CALL hook_vkCmdUpdateBuffer(VkCommandBuffer cb, VkBuffer dstBu
     }
 
     if (is_marker && mbox && d && d->pipe) {
-        const WlFsr4DoorbellPayload *pay = (const WlFsr4DoorbellPayload *)pData;
         LiveCtrlState live_ctrl;
         read_live_ctrl(&live_ctrl);
         __atomic_store_n(&mbox->live_ctrl, pack_live_ctrl(&live_ctrl), __ATOMIC_RELEASE);
@@ -2559,10 +2677,8 @@ static PFN_vkVoidFunction retire_hook(const char *pName) {
 //  2) Sleeps the remaining frame-time slack BEFORE returning to the game so the next
 //     frame samples fresh controller/mouse input at the last possible instant.
 static VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo) {
-    pthread_mutex_lock(&g_mu);
-    DevCtx *d = find_dev_locked(queue);
+    DevCtx *d = find_dev_nolock(queue);
     PFN_vkQueuePresentKHR down = d ? d->QueuePresentKHR : NULL;
-    pthread_mutex_unlock(&g_mu);
     if (!down) return VK_ERROR_DEVICE_LOST;
 
     // 1. Hand the completed frame to the display immediately.
