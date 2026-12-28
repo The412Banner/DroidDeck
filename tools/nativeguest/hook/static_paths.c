@@ -326,7 +326,8 @@ static int libc_add_code(int fd, int *wfd, const char *path, const struct stat *
     struct gosys_hdr h;
     if (!libc_make_header(&h)) return 0;
 
-    uint64_t scratch_v = go_align_up(end_v, 64);
+    // Leave the trailing page of _end to glibc's early allocator (__minimal_malloc).
+    uint64_t scratch_v = go_align_up(end_v, GO_SEGMENT_ALIGN);
     uint64_t cave_v = go_align_up(scratch_v + GOSYS_SCRATCH_SIZE, GO_SEGMENT_ALIGN);
     uint64_t thunks = go_align_up(GOSYS_BLOB_SIZE, 16);
     uint64_t sites = go_align_up(thunks + (uint64_t)scan->count * LIBC_THUNK_SIZE, 16);

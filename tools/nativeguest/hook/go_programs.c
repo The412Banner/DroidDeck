@@ -407,7 +407,8 @@ static int go_append_segment(int fd, int wfd, const struct go_ph *ph, int n, con
     if (pread(fd, entries, table_len, (off_t)table) != (ssize_t)table_len) return -1;
     memcpy(saved, entries, table_len);
     go_wr64(saved + table_len, (uint64_t)now.st_size);
-    uint64_t scratch_v = go_align_up(ph[rw].vaddr + ph[rw].memsz, 64);
+    // Leave the trailing page of _end to glibc's early allocator (__minimal_malloc) in static cgo binaries.
+    uint64_t scratch_v = go_align_up(ph[rw].vaddr + ph[rw].memsz, GO_SEGMENT_ALIGN);
     go_wr64(entries + rw * 56 + 40, scratch_v - ph[rw].vaddr + GOSYS_SCRATCH_SIZE);
     wr32(added, GO_PT_LOAD);
     wr32(added + 4, 4u | GO_PF_X);
@@ -531,7 +532,7 @@ static int prepare_go_program(int fd, const char *path, const struct stat *st) {
         // Is it what would be put there now? (the code of an older The native userland differs)
         if (tr.total_size == GOSYS_BLOB_SIZE && tr.rw_index < (uint32_t)n && ph[tr.rw_index].type == 1 &&
             (linked = go_links(cave_v, site_v, sites, to_thunk, to_entry, back)) > 0) {
-            uint64_t scratch_v = go_align_up(ph[tr.rw_index].vaddr + tr.rw_orig_memsz, 64);
+            uint64_t scratch_v = go_align_up(ph[tr.rw_index].vaddr + tr.rw_orig_memsz, GO_SEGMENT_ALIGN);
             go_build_image(img, &strings, cave_v, scratch_v, to_entry, back, linked, &tr);
             same = pread(fd, have, GOSYS_BLOB_SIZE, (off_t)cave_off) == (ssize_t)GOSYS_BLOB_SIZE &&
                    memcmp(have, img, GOSYS_BLOB_SIZE) == 0 &&
@@ -603,7 +604,7 @@ static int prepare_go_program(int fd, const char *path, const struct stat *st) {
         goto done;
     }
 
-    uint64_t scratch_v = go_align_up(ph[rw].vaddr + ph[rw].memsz, 64);
+    uint64_t scratch_v = go_align_up(ph[rw].vaddr + ph[rw].memsz, GO_SEGMENT_ALIGN);
     struct gosys_trailer info;
     memset(&info, 0, sizeof(info));
     info.text_orig_filesz = ph[text].filesz;

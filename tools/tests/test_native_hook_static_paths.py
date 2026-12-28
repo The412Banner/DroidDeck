@@ -657,15 +657,21 @@ class NativeHookStaticPathsTest(unittest.TestCase):
                 self.start(program, "--help")
                 self.assertNotIn(b"CXLIBEND", program.read_bytes())
 
+    def load_segments(self, data):
+        table, = struct.unpack_from("<Q", data, 32)
+        count, = struct.unpack_from("<H", data, 56)
+        return table, [
+            (i, struct.unpack_from("<IIQQQQQQ", data, table + 56 * i))
+            for i in range(count)
+            if struct.unpack_from("<I", data, table + 56 * i)[0] == 1
+        ]
+
     def test_the_load_segments_stay_in_order(self):
         for program in self.each_kind():
             with self.subTest(program.name):
                 self.start(program, "files")
-                data = program.read_bytes()
-                table, = struct.unpack_from("<Q", data, 32)
-                count, = struct.unpack_from("<H", data, 56)
-                loads = [struct.unpack_from("<IIQQQQQQ", data, table + 56 * i) for i in range(count)]
-                loads = [p for p in loads if p[0] == 1]
+                _, loads = self.load_segments(program.read_bytes())
+                loads = [p for _, p in loads]
                 starts = [p[3] for p in loads]
                 self.assertEqual(starts, sorted(starts))
                 for one, two in zip(loads, loads[1:]):
@@ -673,6 +679,68 @@ class NativeHookStaticPathsTest(unittest.TestCase):
                 for p in loads:
                     self.assertEqual(p[2] % p[7], p[3] % p[7])
                     self.assertNotEqual(p[1] & 3, 3)
+
+    def test_scratch_clears_early_allocator_with_glibc_tunables(self):
+        tunables = "glibc.pthread.rseq=0:glibc.malloc.top_pad=16777216"
+        scratch_size = 2112 + 64 * 32768
+        for program in self.each_kind():
+            with self.subTest(program.name):
+                _, before_loads = self.load_segments(program.read_bytes())
+                orig_end = max(p[3] + p[6] for _, p in before_loads)
+                made = self.root / "tmp/made"
+                if made.exists():
+                    made.rmdir()
+                ran = self.start(program, "files", GLIBC_TUNABLES=tunables)
+                self.assertIn("open=inside", ran.stdout.splitlines())
+                self.assertIn("stat=1", ran.stdout.splitlines())
+                spawn = self.start(program, "spawn", GLIBC_TUNABLES=tunables).stdout.splitlines()
+                self.assertEqual(spawn[0], f"self={self.ldso}")
+                self.assertEqual(spawn[-1], "spawn=0,0 stat=1")
+                data = program.read_bytes()
+                trailer = struct.unpack_from("<8sIIQQQIIQQ", data, len(data) - 64)
+                self.assertEqual(trailer[0], b"CXLIBEND")
+                self.assertEqual(trailer[1], 9)
+                cave_off = trailer[3]
+                hdr_magic, hdr_ver, _, scratch_rel = struct.unpack_from("<8sIIq", data, cave_off)
+                self.assertEqual(hdr_magic, b"CXGOSYS1")
+                self.assertEqual(hdr_ver, 9)
+                _, loads = self.load_segments(data)
+                code = next(p for _, p in loads if p[2] == cave_off)
+                rw = max((p for _, p in loads if p[1] & 2), key=lambda p: p[3] + p[6])
+                scratch_v = code[3] + scratch_rel
+                expected = (orig_end + 0x10000 - 1) & ~0xFFFF
+                self.assertEqual(scratch_v, expected)
+                self.assertEqual(scratch_v % 0x10000, 0)
+                self.assertEqual(rw[3] + rw[6], scratch_v + scratch_size)
+                self.assertLessEqual(rw[3] + rw[6], code[3])
+
+    def test_an_abi8_program_is_repatched_with_aligned_scratch(self):
+        tunables = "glibc.pthread.rseq=0:glibc.malloc.top_pad=16777216"
+        scratch_size = 2112 + 64 * 32768
+        for program in self.each_kind():
+            with self.subTest(program.name):
+                _, before_loads = self.load_segments(program.read_bytes())
+                orig_end = max(p[3] + p[6] for _, p in before_loads)
+                self.start(program, "files")
+                current = program.read_bytes()
+                legacy_data = bytearray(current)
+                trailer_off = len(legacy_data) - 64
+                trailer = struct.unpack_from("<8sIIQQQIIQQ", legacy_data, trailer_off)
+                cave_off = trailer[3]
+                table, loads = self.load_segments(legacy_data)
+                code = next(p for _, p in loads if p[2] == cave_off)
+                rw_idx, rw = max(((i, p) for i, p in loads if p[1] & 2), key=lambda x: x[1][3] + x[1][6])
+                old_scratch = (orig_end + 63) & ~63
+                struct.pack_into("<I", legacy_data, cave_off + 8, 8)
+                struct.pack_into("<q", legacy_data, cave_off + 16, old_scratch - code[3])
+                struct.pack_into("<I", legacy_data, trailer_off + 8, 8)
+                struct.pack_into("<Q", legacy_data, table + rw_idx * 56 + 40, old_scratch - rw[3] + scratch_size)
+                legacy = program.with_name(program.name + "-abi8")
+                legacy.write_bytes(legacy_data)
+                legacy.chmod(0o755)
+                ran = self.start(legacy, "files", GLIBC_TUNABLES=tunables)
+                self.assertIn("open=inside", ran.stdout.splitlines())
+                self.assertEqual(legacy.read_bytes(), current)
 
 
 if __name__ == "__main__":
