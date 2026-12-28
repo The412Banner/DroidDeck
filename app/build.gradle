@@ -412,8 +412,9 @@ def buildVkBridgeServer = tasks.register('buildVkBridgeServer', Exec) {
     inputs.dir(new File(maliBridgeDir, 'server'))
     inputs.dir(new File(maliBridgeDir, 'third_party'))
     inputs.file(new File(maliBridgeDir, 'scripts/build-server-android.sh'))
+    inputs.dir(rootProject.file('tools/malibridge'))
     outputs.dir(vkbridgeJniLibsDir)
-    commandLine 'bash', new File(maliBridgeDir, 'scripts/build-server-android.sh').absolutePath,
+    commandLine 'bash', rootProject.file('tools/malibridge/build-server.sh').absolutePath, maliBridgeDir.absolutePath,
         android.ndkDirectory.absolutePath, vkbridgeJniLibsDir.get().asFile.absolutePath
 }
 android.sourceSets.main.jniLibs.srcDir(vkbridgeJniLibsDir)
