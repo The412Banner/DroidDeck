@@ -227,6 +227,8 @@ int main(int argc, char **argv) {
   size = (size_t)atol(argv[2]) << 20;
   block_urg = argc > 3 && !strcmp(argv[3], "block");
   int undumpable = argc > 3 && !strcmp(argv[3], "undumpable");
+  // half of the blocks are in swap when the pages are written out; readers stay quiet so that they remain there
+  int swapped = argc > 3 && !strcmp(argv[3], "swapped");
   if (undumpable) prctl(PR_SET_DUMPABLE, 0);
   shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   if (shared == MAP_FAILED) return 2;
@@ -234,6 +236,7 @@ int main(int argc, char **argv) {
   snprintf(resume, sizeof(resume), "%s.resume", ctl);
   unlink(resume);
   put(".hold", "");
+  shared->quiet = swapped;
   pid_t child = fork();
   if (child == 0) {
     // the blocks are the child's alone: a page-out skips pages another process still maps
@@ -243,12 +246,24 @@ int main(int argc, char **argv) {
       fill(blocks[i], size, (unsigned)i * 77u + 1u);
     }
     if (mprotect(blocks[2], size, PROT_READ) != 0) _exit(4);
+    // one read-only mapping and one from the heap
+    uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    for (int i = 2; swapped && i < THREADS; i++) {
+      uintptr_t from = ((uintptr_t)blocks[i] + page - 1) & ~(page - 1), to = ((uintptr_t)blocks[i] + size) & ~(page - 1);
+      if (madvise((void *)from, to - from, 21 /* MADV_PAGEOUT */) != 0) _exit(5);
+    }
     pthread_t t[THREADS];
     for (long i = 0; i < THREADS; i++) pthread_create(&t[i], NULL, work, (void *)i);
     for (int i = 0; i < THREADS; i++) pthread_join(t[i], NULL);
     _exit(0);
   }
-  while (shared->progress < 50) nap(10);
+  while (!swapped && shared->progress < 50) nap(10);
+  for (int waited = 0; swapped && __atomic_load_n(&shared->quieted, __ATOMIC_ACQUIRE) < THREADS; waited += 10) {
+    int ended = 0;
+    if (waited >= 30000) kill(child, SIGKILL);
+    if (waitpid(child, &ended, WNOHANG) == child) return WIFEXITED(ended) ? WEXITSTATUS(ended) : 6;
+    nap(10);
+  }
   // the request must find reader 0 with every signal blocked already
   for (int waited = 0; block_urg && !__atomic_load_n(&shared->masked, __ATOMIC_ACQUIRE); waited += 10) {
     if (waited >= 5000) {
@@ -372,15 +387,18 @@ int main(int argc, char **argv) {
     return 0;
   }
   long after = rss_kb(child);
-  shared->quiet = 0;
+  shared->quiet = swapped;
   long frozen_at = shared->progress;
   nap(500);
   long frozen_now = shared->progress;
   put(".resume", stale ? "2" : "1");
   long restored = spilled > 0 ? wait_for(".restored.", child, 20000) : 0;
+  long back_quiet = rss_kb(child);
+  shared->quiet = 0;
+  if (swapped) nap(3000);  // every block is read through, whatever was paged out included
   for (int waited = 0; shared->progress == frozen_now && waited < 10000; waited += 10) nap(10);
   long resumed = shared->progress;
-  long back = rss_kb(child);
+  long back = swapped ? back_quiet : rss_kb(child);
   shared->stop = 1;
   int status = 0;
   waitpid(child, &status, 0);
@@ -422,7 +440,9 @@ class ZramSpillPreloadTest(unittest.TestCase):
         lib = cls.dir / "libzram.so"
         prog = cls.dir / "spill"
         (cls.dir / "spill.c").write_text(PROGRAM)
-        subprocess.run(["cc", "-O2", "-shared", "-fPIC", f'-DZR_CTL="{cls.ctl}"', "-o", str(lib),
+        cls.meminfo = cls.dir / "meminfo"
+        subprocess.run(["cc", "-O2", "-shared", "-fPIC", f'-DZR_CTL="{cls.ctl}"', f'-DZR_MEMINFO="{cls.meminfo}"',
+                        "-o", str(lib),
                         str(PRELOAD / "zram.c"), str(PRELOAD / "memspill.c"), "-ldl"], check=True)
         subprocess.run(["cc", "-O2", "-pthread", "-o", str(prog), str(cls.dir / "spill.c")], check=True)
         (cls.dir / "loaded.c").write_text(LOADED)
@@ -440,8 +460,9 @@ class ZramSpillPreloadTest(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.dir, ignore_errors=True)
 
-    def run_spill(self, *extra, start=()):
+    def run_spill(self, *extra, start=(), free_kb=64 << 20):
         self.ctl.write_text("0")
+        self.meminfo.write_text(f"MemFree: {free_kb} kB\n")
         env = dict(os.environ, LD_PRELOAD=str(self.lib))
         env.pop("DDNATV_ROOT", None)
         out = subprocess.run([*start, str(self.prog), str(self.ctl), "64", *extra], env=env, check=True,
@@ -462,6 +483,22 @@ class ZramSpillPreloadTest(unittest.TestCase):
         self.assertGreaterEqual(r["restored"], 0)
         self.assertGreater(r["resumed"], 0)
         self.assertEqual(r["errors"], 0)
+
+    def test_pages_that_were_in_swap_go_back_there_when_memory_is_short(self):
+        self.need_tracing()
+        if not self.can_page_out:
+            self.skipTest("this host does not page anonymous memory out")
+        roomy = self.run_spill("swapped")
+        short = self.run_spill("swapped", free_kb=0)
+        for r in (roomy, short):
+            self.assertEqual(r["exit"], 0)
+            self.assertGreater(r["spilled"], 200 * 1024)
+            self.assertEqual(r["restored"], 0)
+            self.assertGreater(r["resumed"], 0)
+            self.assertEqual(r["errors"], 0)
+        # with room every page comes back into memory; without, the two blocks that were in swap stay out of it
+        self.assertGreater(roomy["back"], roomy["before"] + 96 * 1024)
+        self.assertLess(short["back"], short["before"] + 32 * 1024)
 
     def test_a_program_started_in_a_loaded_session_spills_too(self):
         self.need_tracing()

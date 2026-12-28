@@ -61,6 +61,7 @@
 #define ZR_READ_CHUNK (4UL << 20)
 #define ZR_ROOM (96L << 10)  // kB
 #define ZR_ROOM_WAIT 300      // ms
+#define ZR_OUT_PAGES 16       // a shorter swapped stretch stays with its neighbours: splitting costs more than it saves
 #define ZR_READ_IOV 64
 #define ZR_SPILL_RUNS ((16UL << 20) / sizeof(struct zr_run))
 #define ZR_SPILL_TIDS 8192
@@ -234,7 +235,7 @@ static uint16_t zr_gen = 1;
 static unsigned long zr_cursor;
 static unsigned long zr_visits;
 static struct zr_run {
-  unsigned long addr, len, off, writable;
+  unsigned long addr, len, off, writable, swapped;
 } *zr_runs;
 static char *zr_bounce;  // followed by the readers' stacks
 #define ZR_BOUNCE (ZR_SPILL_CHUNK + ZR_READERS * ZR_STACK)
@@ -987,7 +988,7 @@ static long zr_io(long call, int fd, unsigned long addr, unsigned long len, unsi
 }
 
 static struct {
-  int fd, direct, active, failed;
+  int fd, direct, active, failed, short_of_room;
   unsigned long next, total;
 } zr_job;
 
@@ -1013,6 +1014,14 @@ static int zr_readv(struct iovec *iov, int count, unsigned long off) {
   return 0;
 }
 
+// What was in zRAM when it was written out goes back there; kept when the kernel refuses.
+static void zr_page_out(const struct zr_run *run, unsigned long from, unsigned long to) {
+  if (!run->swapped || !zr_job.short_of_room) return;
+  if (from < run->off) from = run->off;
+  if (to > run->off + run->len) to = run->off + run->len;
+  if (from < to) zr_sys(SYS_madvise, run->addr + (from - run->off), to - from, MADV_PAGEOUT);
+}
+
 // Each reader takes the next chunk of the file and reads it straight into the pages it came from, so that one
 // reader's page faults overlap another's wait for storage.
 static void zr_read_part(void) {
@@ -1023,14 +1032,14 @@ static void zr_read_part(void) {
     unsigned long at = __atomic_fetch_add(&zr_job.next, ZR_READ_CHUNK, __ATOMIC_ACQ_REL);
     if (at >= zr_job.total) return;
     unsigned long end = zr_job.total - at > ZR_READ_CHUNK ? at + ZR_READ_CHUNK : zr_job.total;
-    unsigned long i = 0, last = zr_run_count;
+    unsigned long i = 0, last = zr_run_count, last_run = zr_run_count;
     while (i < last) {
       unsigned long mid = (i + last) / 2;
       if (zr_runs[mid].off + zr_runs[mid].len <= at) i = mid + 1;
       else last = mid;
     }
     for (unsigned long pos = at; pos < end;) {
-      unsigned long from = pos;
+      unsigned long from = pos, first = i;
       int count = 0;
       while (count < ZR_READ_IOV && pos < end && zr_runs[i].writable) {
         const struct zr_run *run = &zr_runs[i];
@@ -1042,6 +1051,8 @@ static void zr_read_part(void) {
       }
       if (count > 0) {
         if (zr_readv(iov, count, from) < 0) __atomic_store_n(&zr_job.failed, 1, __ATOMIC_RELEASE);
+        else
+          for (unsigned long r = first; r < last_run && zr_runs[r].off < pos; r++) zr_page_out(&zr_runs[r], from, pos);
       } else {
         // Not writable in place: left for zr_restore_runs.
         pos = zr_runs[i].off + zr_runs[i].len;
@@ -1060,6 +1071,11 @@ static int zr_restore_runs(int fd, int mem, int *direct) {
   zr_job.failed = 0;
   zr_job.next = 0;
   zr_job.total = zr_run_count ? zr_runs[zr_run_count - 1].off + zr_runs[zr_run_count - 1].len : 0;
+  // With free memory for all of it, nothing has to make room, and every page stays in memory.
+  char text[160];
+  long got = zr_read_text(ZR_MEMINFO, text, sizeof(text) - 1);
+  text[got > 0 ? got : 0] = 0;
+  zr_job.short_of_room = got > 0 && zr_field(text, "MemFree:") < (long)(zr_job.total / 1024) + ZR_ROOM;
   __atomic_store_n(&zr_job.active, 1, __ATOMIC_RELEASE);
   long readers[ZR_READERS];
   for (int i = 0; i < ZR_READERS; i++)
@@ -1092,8 +1108,31 @@ static int zr_restore_runs(int fd, int mem, int *direct) {
       }
       done += step;
     }
+    zr_page_out(run, run->off, run->off + run->len);
   }
   return 0;
+}
+
+// Records a written stretch; its pages that came out of zRAM get runs of their own, over the same bytes of the file.
+static void zr_add_runs(const uint64_t *entries, unsigned long addr, unsigned long pages, unsigned long off,
+                        int writable) {
+  unsigned long kept = 0;
+  for (unsigned long i = 0; i < pages && zr_run_count + 2 < ZR_SPILL_RUNS;) {
+    unsigned long j = i;
+    while (j < pages && !(entries[j] & ZR_PRESENT)) j++;
+    if (j - i >= ZR_OUT_PAGES) {
+      if (i > kept)
+        zr_runs[zr_run_count++] = (struct zr_run){addr + kept * zr_page, (i - kept) * zr_page, off + kept * zr_page,
+                                                  (unsigned long)writable, 0};
+      zr_runs[zr_run_count++] = (struct zr_run){addr + i * zr_page, (j - i) * zr_page, off + i * zr_page,
+                                                (unsigned long)writable, 1};
+      kept = j;
+    }
+    i = j + 1;
+  }
+  if (pages > kept)
+    zr_runs[zr_run_count++] = (struct zr_run){addr + kept * zr_page, (pages - kept) * zr_page, off + kept * zr_page,
+                                              (unsigned long)writable, 0};
 }
 
 static unsigned long zr_spill_range(int pagemap, int fd, unsigned long start, unsigned long end, int writable,
@@ -1120,7 +1159,7 @@ static unsigned long zr_spill_range(int pagemap, int fd, unsigned long start, un
       }
       zr_helper_discarded = 1;
       if (zr_sys(SYS_madvise, from, len, MADV_DONTNEED) == 0) {
-        zr_runs[zr_run_count++] = (struct zr_run){from, len, *off, (unsigned long)writable};
+        zr_add_runs(zr_entries + i, from, j - i, *off, writable);
         *off += len;
         spilled += len;
       }
