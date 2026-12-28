@@ -656,6 +656,7 @@ screen, and the size the window still has from the grown screen does not grow it
 screen larger than the screen keeps the larger screen (0130), and Steam games are as before.
 `tests/screen-fit.cpp` covers these steps.
 
+
 ## 0998 Wayland backend: verified producer acquire fences for forwarded frames
 
 When the app opts in and the parent Wayland registry actually advertises
@@ -684,6 +685,23 @@ assumption that a nested session leaves the cursor to the host. With `gamescope_
 Gamescope draw it, so a cursor whose hotspot is not its top left corner, such as a crosshair, a hand or a text beam,
 appeared down and to the right of where the click landed. The hotspot is now applied whenever the cursor is drawn.
 `tools/gamescope/tests/cursor-in-window.cpp` checks that the hotspot lands on the pointer.
+
+## 0160 Cursor scale follows the current output height
+
+This patch changes the fractional calculation in upstream
+`src/steamcompmgr.cpp` (`MouseCursor::GetDesiredSize`): upstream floors
+`g_nOutputHeight / g_nCursorScaleHeight` before multiplying by the base cursor size. The patch
+floors after multiplication instead. Keep the threshold passed by `--cursor-scale-height` fixed
+at launch; recalculating it on each output resize would keep the cursor's pixel size constant
+instead of preserving its size relative to the output.
+
+At a 1080-pixel output height, the 150% option passes a threshold of 720. Upstream's
+`36 * floor(1080 / 720)` yields 36 px, the same as 100%; this patch uses
+`floor(36 * 1080 / 720)`, which yields 54 px. The cursor therefore scales with the current
+output height while retaining the selected ratio across resizes.
+
+The patch does not change `MouseCursor::paint`'s lower bound on cursor texture scaling.
+
 
 ## 0161 rendervulkan: a composited picture is encoded with colour management off
 
