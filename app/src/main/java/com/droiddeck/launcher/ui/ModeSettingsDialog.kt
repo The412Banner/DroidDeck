@@ -347,8 +347,8 @@ fun ModeSheetRows(s: ModeSettings, a: ModeSettingsActions, tab: String, extras: 
                 )
             }
             ChoiceRow(
-                host, "upscaler", stringResource(R.string.display_filter), null,
-                SessionPrefs.upscalerChoices(LocalContext.current), s.upscaler,
+                host, "upscaler", stringResource(R.string.display_filter), scalingFilterHint(s.upscaler),
+                SessionPrefs.upscalerChoices(LocalContext.current, saved = s.upscaler), s.upscaler,
                 note = stringResource(R.string.display_filter_note), onPick = a.onUpscaler,
             )
             if (SessionPrefs.upscalerHasSharpness(s.upscaler)) SliderRow(

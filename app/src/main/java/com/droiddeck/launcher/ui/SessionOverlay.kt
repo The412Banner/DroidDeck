@@ -1167,14 +1167,14 @@ private fun DrawerDisplayPage(host: MenuHost, a: DrawerActions, track: (String) 
             chipModifier = track("session-fullscreen"), onPick = a.onFullscreenMode)
         if (a.steam || a.desktop) PicturePositionRow(host, a.picturePosition, track("picture-position"), onPick = a.onPicturePosition)
     }
-    val filters = SessionPrefs.upscalerChoices(LocalContext.current)
+    val filters = SessionPrefs.upscalerChoices(LocalContext.current, saved = a.upscaler)
     val integer = stringResource(if (a.integerScaling) R.string.display_scaling_integer else R.string.display_scaling_fit)
     SettingsGroup(stringResource(R.string.display_image_scaling), key = "display-scaling",
         detail = summary(filters.labelOf(a.upscaler), integer.takeIf { a.steam })) {
         if (a.steam) SettingsRow(stringResource(R.string.display_integer_scaling), null) {
             PadTextButton(onClick = { a.onIntegerScaling(!a.integerScaling) }, modifier = track("integer-scaling")) { Text(integer) }
         }
-        ChoiceRow(host, "upscaler", stringResource(R.string.display_filter), null, filters, a.upscaler,
+        ChoiceRow(host, "upscaler", stringResource(R.string.display_filter), scalingFilterHint(a.upscaler), filters, a.upscaler,
             note = stringResource(R.string.display_filter_note),
             chipModifier = track("upscaler"), onPick = a.onUpscaler)
         if (SessionPrefs.upscalerHasSharpness(a.upscaler)) SliderRow(
